@@ -1,0 +1,13 @@
+material group_pathfinding_ghost
+{
+	technique
+	{
+		pass
+		{
+			texture_unit diffuseMap
+			{
+				texture group_pathfinding_ghost.dds
+			}
+		}
+	}
+}

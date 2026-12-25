@@ -7,8 +7,11 @@ public sealed class GroupPathfindingMod : IMod
 {
     public void Initialize(ModContext context)
     {
-        GroupRoutes.Log = context.Log;
+        Parts.Log = context.Log;
         context.AddSettings(new Settings());
-        GroupRoutes.Install(context.Harmony);
+        context.AddFrame(frame => Ghosts.Draw(context, frame));
+
+        // Last: it says in the log which parts this version of the game has no place for.
+        Parts.Install(context.Harmony);
     }
 }

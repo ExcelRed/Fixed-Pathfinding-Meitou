@@ -52,7 +52,8 @@ sealed record Needs(float[] Radii, WaterCost Water, IReadOnlySet<string> Barred,
         for (int k = 0; k < 4; k++)
         {
             int known = Memory.Version;
-            var next = Memory.Use(() => Search(nav, r, roads && !Memory.OffRoads, Memory.OffRoads ? 0 : r.RoadPreference));
+            var next = ZonesAhead.WithRoad(GroupRoutes.RoadStretch(nav),
+                () => Memory.Use(() => Search(nav, r, roads && !Memory.OffRoads, Memory.OffRoads ? 0 : r.RoadPreference)));
             found = next ?? found;
             if (next is null || Memory.Version == known || !next.IsProvisional) break;
             if (next.RoadWaypoints is not null) Memory.OffRoads = true;

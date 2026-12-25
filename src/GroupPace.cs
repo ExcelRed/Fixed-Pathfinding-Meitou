@@ -9,13 +9,22 @@ namespace GroupPathfinding;
 
 /// <summary>
 /// The pace of a group in Group speed, each member by the gap to the one behind it along the route. Running behind (the last): full speed. Catch up
-/// (from the start, and once the gap is over 5 m): slower than the one behind aims for by 1% for each metre of the gap and 1% more, down to a stop.
-/// Stay together (once the gap is under 2 m): the slowest member's top speed. Worked out once a tick before the characters move, and only read while
-/// they do.
+/// (from the start, and once the gap is over <see cref="CatchUpMetres"/>): slower than the one behind aims for, more the bigger the gap, down to
+/// <see cref="MostSlowdown"/> under the slowest member's top speed at <see cref="MostSlowdownMetres"/>. Stay together (once the gap is under
+/// <see cref="TogetherMetres"/>): the slowest member's top speed. Worked out once a tick before the characters move, and only read while they do.
 /// </summary>
 static class GroupPace
 {
-    const float CatchUpGap = 50, TogetherGap = 20;
+    /// <summary>World units in a metre.</summary>
+    const float Metre = 10;
+
+    /// <summary>The gap in metres over which a member lets the one behind catch up, and the one under which it stays together with it.</summary>
+    static int CatchUpMetres => Options.CatchUpMetres;
+    static int TogetherMetres => Options.TogetherMetres;
+
+    /// <summary>The most a member slows down for others, in percent of the slowest member's top speed (100: a halt), and the gap it does so at.</summary>
+    static int MostSlowdown => Options.MostSlowdown;
+    static int MostSlowdownMetres => Options.MostSlowdownMetres;
 
     /// <summary>How much slower a whole group goes than the slowest member of the other groups of its order that are behind it.</summary>
     const float GroupSlower = 0.95f;
@@ -23,7 +32,10 @@ static class GroupPace
     /// <summary>Searches for a way on that failed in a row before a member counts as stuck and the others stop waiting for it.</summary>
     const int StuckRepaths = 3;
 
-    public static bool Enabled { get; set; } = true;
+    static bool Enabled => Options.Pace && Parts.Pace.Works;
+
+    /// <summary>In Run everyone goes at their own top speed, with no pace shared by those ordered together.</summary>
+    static bool FreeRun => Options.FreeRun;
 
     /// <summary>This tick's speed caps, by world and character slot.</summary>
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<GroupSpeeds, Dictionary<int, float>> s_caps = [];
@@ -37,7 +49,15 @@ static class GroupPace
             caps.Clear();
             if (!Enabled || !GroupRoutes.Enabled) return;
 
-            foreach (var squad in GroupRoutes.GroupsOf(world).GroupBy(g => g.Squad)) PaceSquad(world, squad, caps);
+            try
+            {
+                foreach (var squad in GroupRoutes.GroupsOf(world).GroupBy(g => g.Squad)) PaceSquad(world, squad, caps);
+            }
+            catch (Exception e)
+            {
+                caps.Clear();
+                Parts.Pace.Fail(e);
+            }
         }
     }
 
@@ -46,7 +66,9 @@ static class GroupPace
     {
         static void Postfix(GroupSpeeds __instance, int slot, CharacterCold cold, ref float __result)
         {
-            if (cold.RunSpeed == SpeedMode.Group && s_caps.TryGetValue(__instance, out var caps) && caps.TryGetValue(slot, out float cap)) __result = cap;
+            // Run (SpeedMode.Free): no shared pace, as in the original game.
+            if (FreeRun && GroupSpeeds.RunsTogether(cold)) __result = float.MaxValue;
+            else if (cold.RunSpeed == SpeedMode.Group && s_caps.TryGetValue(__instance, out var caps) && caps.TryGetValue(slot, out float cap)) __result = cap;
         }
     }
 
@@ -102,7 +124,7 @@ static class GroupPace
             {
                 // Everyone out of Group speed is no news.
                 if (why is not null && why != "not in Group speed" || m.LeftOut is not null || group.Line.Count > 0)
-                    GroupRoutes.Log(why is null ? $"the group waits for {cold.Name} again" : $"the group does not wait for {cold.Name}: {why}");
+                    Parts.Log(why is null ? $"the group waits for {cold.Name} again" : $"the group does not wait for {cold.Name}: {why}");
                 m.LeftOut = why;
             }
             if (why is not null) continue;
@@ -130,16 +152,27 @@ static class GroupPace
             if (i > 0)
             {
                 float gap = along - line[i - 1].Along;
-                if (gap > CatchUpGap) m.Together = false;
-                else if (gap < TogetherGap) m.Together = true;
+                if (gap > CatchUpMetres * Metre) m.Together = false;
+                else if (gap < TogetherMetres * Metre) m.Together = true;
 
-                aim = m.Together ? slowest : MathF.Min(top, behind * (1 - SlowerAt(gap)));
+                aim = m.Together ? slowest : MathF.Min(top, Slowed(behind, slowest, gap / Metre));
             }
 
             caps[slot] = behind = MathF.Min(aim, most);
         }
     }
 
-    /// <summary>The part of its speed a member gives up at a gap: 6% at 5 m, 11% at 10 m, all of it from 99 m.</summary>
-    static float SlowerAt(float gap) => Math.Clamp((gap / 10 + 1) / 100, 0, 1);
+    /// <summary>
+    /// The speed at a gap of <paramref name="metres"/>: from 1% under <paramref name="behind"/>, the speed of the one behind, evenly down to the
+    /// lowest one at the gap of the most slowdown.
+    /// </summary>
+    static float Slowed(float behind, float slowest, float metres)
+    {
+        float most = MostSlowdown / 100f, lowest = slowest * (1 - most);
+        if (behind <= lowest) return lowest;
+
+        float first = most > 0.01f ? 0.01f / most : 1;
+        float part = Math.Clamp(first + (1 - first) * metres / MostSlowdownMetres, 0, 1);
+        return float.Lerp(behind, lowest, part);
+    }
 }

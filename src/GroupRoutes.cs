@@ -21,12 +21,26 @@ static class GroupRoutes
     /// <summary>As the game's own shared start (SquadRoute): starts within 20 m and goals within 8 m.</summary>
     const float StartReach = 200, GoalReach = 80;
 
-    /// <summary>How far ahead (units) the front's way is walked through in advance, and the steps a tick may spend on it.</summary>
-    const float CheckReach = 400;
+    /// <summary>How far ahead the front's way is walked through in advance, in metres.</summary>
+    static int CheckMetres => Options.CheckMetres;
+
+    /// <summary>The steps a tick may spend on that, and their length in units.</summary>
     const int CheckSteps = 60;
-    const float CheckStep = 3;
+    const float CheckStep = Ghost.StepLength;
+
+    /// <summary>How many ghosts test the way of each group.</summary>
+    static int GhostCount => Options.GhostCount;
+
+    /// <summary>Whether another ghost goes once down each new route, and its speed against the group's fastest member.</summary>
+    static bool SendsScout => Options.SendsScout;
+    const float ScoutSpeed = 1.5f;
+
+    /// <summary>Seconds between two requests for the next stretch because the farthest ghost waits for it.</summary>
+    const float ExtendSeconds = 1;
+
 
     const int MaxSnags = 8;
+    static int s_nextId;
 
     /// <summary>Seconds between looks at whether the water costs still hold, and how much they may change.</summary>
     const float WaterSeconds = 2, WaterChange = 0.1f;
@@ -35,9 +49,9 @@ static class GroupRoutes
     const float RerouteSeconds = 10;
     const float RejoinSeconds = 5;
 
-    public static bool Enabled { get; set; } = true;
-    public static bool ChecksAhead { get; set; } = true;
-    public static Action<string> Log { get; set; } = _ => { };
+    public static bool Enabled => Options.OneRoute && Parts.Routes.Works;
+    static bool ChecksAhead => Options.ChecksAhead;
+    static void Log(string line) => Parts.Log(line);
 
     /// <summary>The groups made of one order, by the shared start the game gives its entries.</summary>
     static readonly ConditionalWeakTable<SquadRoute, List<Group>> s_orders = [];
@@ -100,8 +114,25 @@ static class GroupRoutes
         public int RoadIndex;
 
         public Vector3[]? Checked;
-        public int CheckCursor, CheckStuck, CheckTurned;
-        public Vector3 CheckAt;
+        public float[] CheckLengths = [];
+
+        /// <summary>The point of <see cref="Checked"/> the front walked to last tick.</summary>
+        public int CheckFront;
+
+        /// <summary>The farthest first, then the others back to the front.</summary>
+        public readonly List<Ghost> Ghosts = [];
+
+        /// <summary>The one sent once down a new route, and whether a route still waits for one.</summary>
+        public Ghost? Scout;
+        public bool ScoutDue;
+
+        /// <summary>Whether the way being looked for only goes on from the present one, not a new route.</summary>
+        public bool Extends;
+
+        /// <summary>Until this tick the next stretch is not asked for again because the ghost waits for it.</summary>
+        public long ExtendTick;
+        public float CheckRadius;
+        public readonly int Id = Interlocked.Increment(ref s_nextId);
         public WaterCost Water;
 
         /// <summary>The pace: this tick's order, last first.</summary>
@@ -113,17 +144,8 @@ static class GroupRoutes
 
     internal static IReadOnlyList<Group> GroupsOf(World world) => s_worlds.TryGetValue(world, out var groups) ? groups : [];
 
-    public static void Install(Harmony harmony)
-    {
-        harmony.CreateClassProcessor(typeof(SearchRules).GetNestedType("RelaxPatch", System.Reflection.BindingFlags.NonPublic)!).Patch();
-        foreach (var patch in new[] { typeof(OrderPatch), typeof(SubmitPatch), typeof(AnswersPatch), typeof(SchedulePatch), typeof(PathForPatch),
-            typeof(WayMemory.TowardPatch), typeof(WayMemory.GridPatch),
-            typeof(Acceleration.Patch), typeof(GroupPace.GatherPatch), typeof(GroupPace.OfPatch) })
-            harmony.CreateClassProcessor(patch).Patch();
-    }
-
     [HarmonyPatch(typeof(SquadRoute), nameof(SquadRoute.For))]
-    static class OrderPatch
+    public static class OrderPatch
     {
         static void Postfix(World world, SquadRoute? __result)
         {
@@ -132,51 +154,110 @@ static class GroupRoutes
     }
 
     [HarmonyPatch(typeof(SquadRoute), nameof(SquadRoute.PathFor))]
-    static class PathForPatch
+    public static class PathForPatch
     {
         static bool Prefix(SquadRoute __instance, PathRequest request, ref PathResult? __result)
         {
             if (!s_plans.TryGetValue(__instance, out var plan)) return true;
 
-            __result = plan.Run(request);
-            return false;
+            try
+            {
+                __result = plan.Run(request);
+                return false;
+            }
+            catch (Exception e)
+            {
+                // The game's own search answers.
+                Parts.Routes.Fail(e);
+                return true;
+            }
         }
     }
 
     [HarmonyPatch(typeof(MovementSystem), nameof(MovementSystem.SubmitPath))]
-    static class SubmitPatch
+    public static class SubmitPatch
     {
         static bool Prefix(MovementSystem __instance, World world, int slot, ref CharacterHot next, CharacterCold cold)
         {
-            if (GroupOf(world, slot, next, cold) is not { } group) return true;
+            try
+            {
+                if (GroupOf(world, slot, next, cold) is not { } group) return true;
 
-            return !Ask(__instance, world, group, slot, ref next, cold);
+                return !Ask(__instance, world, group, slot, ref next, cold);
+            }
+            catch (Exception e)
+            {
+                Parts.Routes.Fail(e);
+                return true;
+            }
         }
     }
 
     [HarmonyPatch(typeof(MovementSystem), nameof(MovementSystem.ApplyAnswers))]
-    static class AnswersPatch
+    public static class AnswersPatch
     {
         static void Postfix(World world)
         {
-            if (s_worlds.TryGetValue(world, out var groups)) TakeAnswers(world, groups);
+            try
+            {
+                if (s_worlds.TryGetValue(world, out var groups)) TakeAnswers(world, groups);
+            }
+            catch (Exception e)
+            {
+                Parts.Routes.Fail(e);
+            }
         }
     }
 
     [HarmonyPatch(typeof(MovementSystem), nameof(MovementSystem.Schedule))]
-    static class SchedulePatch
+    public static class SchedulePatch
     {
         static void Postfix(MovementSystem __instance, World world)
         {
-            if (!Enabled || !s_worlds.TryGetValue(world, out var groups)) return;
-
-            foreach (var group in groups)
+            try
             {
-                if (group.Trunk is null) Start(__instance, world, group);
-                if (ChecksAhead) LookAhead(__instance, world, group);
-                WatchWater(__instance, world, group);
-                Rejoin(__instance, world, group);
+                Tick(__instance, world);
             }
+            catch (Exception e)
+            {
+                Parts.Routes.Fail(e);
+            }
+        }
+    }
+
+    static void Tick(MovementSystem movement, World world)
+    {
+        if (!Enabled || !s_worlds.TryGetValue(world, out var groups))
+        {
+            ZonesAhead.Look(world, []);
+            if (Ghosts.Show) Ghosts.Publish(world.Tick, []);
+            return;
+        }
+
+        foreach (var group in groups)
+        {
+            if (group.Trunk is null) Start(movement, world, group);
+            if (ChecksAhead) LookAhead(movement, world, group);
+            WatchWater(movement, world, group);
+            Rejoin(movement, world, group);
+        }
+
+        ZonesAhead.Look(world, ChecksAhead ? Fronts(world, groups) : []);
+        if (Ghosts.Show) Ghosts.Publish(world.Tick, GhostsOf(world, groups));
+    }
+
+    /// <summary>The way ahead of each group's front, and how far its ghosts go along it.</summary>
+    static IEnumerable<(Vector3 At, Vector3[] Path, int Cursor, float Reach)> Fronts(World world, List<Group> groups)
+    {
+        if (NavmeshWalkability.Of(world.Walkability) is not { } nav) yield break;
+
+        foreach (var group in groups)
+        {
+            if (Front(world, group) is not { } front) continue;
+
+            int slot = front.Id.Slot;
+            var hot = world.Characters.Next[slot];
+            yield return (hot.Position, world.Characters.Cold(slot)!.Path, hot.PathCursor, Reach(hot.MaxSpeed, nav));
         }
     }
 
@@ -294,6 +375,8 @@ static class GroupRoutes
         if (group.Leader == me && tries < 2)
         {
             Lead(movement, world, nav, group, me, slot, ref next, cold);
+            // Ground on the way was loaded, or the rough part comes near.
+            group.Extends = tries == 0 && walking;
             return true;
         }
 
@@ -320,10 +403,11 @@ static class GroupRoutes
                 if (front != me)
                 {
                     next.Flags = (ushort)(next.Flags & ~(ushort)MoveFlags.NeedPath);
-                    if ((hot.Flags & (ushort)MoveFlags.NeedPath) == 0) MovementSystem.AskSplice(ref hot, frontCold);
+                    if ((hot.Flags & (ushort)MoveFlags.NeedPath) == 0) AskOn(ref hot, frontCold);
                 }
 
                 Lead(movement, world, nav, group, front, s, ref hot, frontCold);
+                group.Extends = true;
                 return true;
             }
         }
@@ -433,6 +517,9 @@ static class GroupRoutes
             if (group.Leader != me && group.Road is { } taken) TakeOverRoad(group, taken, next, cold, Goal(world, next, cold));
 
             splice = MovementSystem.SpliceTarget(next, cold);
+            // Since 0.48.0 it can be a place on a leg of the rough part, at the terrain grid's height.
+            if (splice is { } onLeg && onLeg != cold.Path[cold.SpliceEnd])
+                splice = onLeg with { Y = world.Walkability.TerrainHeight(onLeg.X, onLeg.Z) };
             if (splice is null) road = MovementSystem.NextRoadWaypoints(next, cold, out roadIndex);
         }
 
@@ -450,6 +537,7 @@ static class GroupRoutes
         else cold.SpliceRequest = cold.LastSplice = cold.PathRequest;
 
         me.Asked = group.Version + 1;
+        group.Extends = false;
         group.Leader = me;
         group.LeadRequest = cold.PathRequest;
     }
@@ -550,6 +638,8 @@ static class GroupRoutes
     {
         Vector3[] head = [cold.PathStart, .. cold.Path];
         int exact = cold.PathExact == int.MaxValue ? int.MaxValue : cold.PathExact + 1;
+        bool goesOn = group.Extends && !fresh && group.Trunk is { } was && Keeps(head.AsSpan(0, Math.Min(exact, head.Length)), was.Points, SameWay);
+        group.ScoutDue |= !goesOn;
         group.Version++;
         group.Trunk = Trunk.After(fresh ? null : group.Trunk, head, exact, group.Version);
         group.Leader = leader;
@@ -561,6 +651,106 @@ static class GroupRoutes
 
         group.RerouteTick = world.Tick + (long)(RerouteSeconds / world.TickSeconds);
         Log($"the way of {cold.Name} is blocked: the whole group takes a new route");
+    }
+
+    /// <summary>How far the farthest ghost goes, for a front of this speed.</summary>
+    static float Reach(float speed, NavmeshWalkability nav) => MathF.Max(CheckMetres * 10, speed * nav.GameSpeed * 0.5f);
+
+    /// <summary>The detailed stretch of a road trip the ghosts need; 0: the game's own.</summary>
+    internal static float RoadStretch(NavmeshWalkability nav) => ChecksAhead ? ZonesAhead.RoadFor(Reach(FastWalker, nav)) : 0;
+
+    /// <summary>About the fastest a character gets (60 mph).</summary>
+    const float FastWalker = 268;
+
+    /// <summary>How far (units) a detailed stretch may lie from the rough guess it replaces and still be the same way.</summary>
+    const float SameWay = 400;
+
+    /// <summary>Whether every point lies within <paramref name="most"/> units of the path.</summary>
+    static bool Keeps(ReadOnlySpan<Vector3> points, Vector3[] path, float most)
+    {
+        foreach (var p in points)
+        {
+            bool near = false;
+            for (int i = 1; i < path.Length && !near; i++)
+                near = Trunk.SegmentDistance(new(p.X, p.Z), new(path[i - 1].X, path[i - 1].Z), new(path[i].X, path[i].Z), out _) <= most;
+            if (!near) return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Has a walker ask for the stretch past the detailed part of its way, <paramref name="end"/> points of which <paramref name="planned"/> units are
+    /// ahead. False: the ground there is not loaded yet, or enough is planned.
+    /// </summary>
+    static bool AskPast(NavmeshWalkability nav, ref CharacterHot n, CharacterCold cold, int end, float planned)
+    {
+        var path = cold.Path;
+        bool road = MovementSystem.HasRoadRoute(n, cold);
+        float most = road ? RoadStretch(nav) : MathF.Max(MovementSystem.SpliceReach, planned + 1500);
+        if (planned > (road ? most * 0.8f : LongestPlanned)) return false;
+
+        // The farthest place on the rough part with loaded ground all the way to it.
+        Vector3? place = null;
+        int before = 0;
+        float left = most - planned - 50;
+        for (int i = end; i < path.Length && left > 0; i++)
+        {
+            var (a, b) = (path[i - 1], path[i]);
+            float leg = Vector2.Distance(new(a.X, a.Z), new(b.X, b.Z));
+            for (float d = MathF.Min(NavmeshWalkability.HandoverStep, leg); d <= left; d = MathF.Min(d + NavmeshWalkability.HandoverStep, leg))
+            {
+                var p = Vector3.Lerp(a, b, d / MathF.Max(leg, 1e-3f));
+                if (!NavmeshWalkability.WellInside(nav.World, p))
+                {
+                    left = 0;
+                    break;
+                }
+
+                (place, before) = (p, i);
+                if (d >= leg) break;
+            }
+
+            left -= leg;
+        }
+
+        if (place is not { } to) return false;
+        if (road)
+        {
+            AskOn(ref n, cold);
+            return true;
+        }
+
+        if (cold.PathGoal != n.Goal) return false;
+
+        // The rough part's legs can be thousands of units long, and the game asks only as far as a point of the path: it gets one there.
+        if (Vector2.Distance(new(to.X, to.Z), new(path[before].X, path[before].Z)) > 1)
+            cold.Path = [.. path.AsSpan(0, before), to with { Y = nav.TerrainHeight(to.X, to.Z) }, .. path.AsSpan(before)];
+        cold.SplicePath = cold.Path;
+        cold.SpliceEnd = before;
+        cold.SpliceGoal = n.Goal;
+        s_spliceTo?.SetValue(cold, null);
+        n.Flags |= (ushort)MoveFlags.NeedPath;
+        return true;
+    }
+
+    /// <summary>No more than this (units) of a winding way over open ground is planned in detail.</summary>
+    const float LongestPlanned = 8000;
+
+    /// <summary>Since 0.48.0: a place on a leg to ask as far as, instead of a point of the path.</summary>
+    static readonly System.Reflection.PropertyInfo? s_spliceTo = AccessTools.DeclaredProperty(typeof(CharacterCold), "SpliceTo");
+
+    /// <summary>Has a walker ask for the next stretch of its way: along its road, or by a splice of its path.</summary>
+    static void AskOn(ref CharacterHot n, CharacterCold cold)
+    {
+        if (!MovementSystem.HasRoadRoute(n, cold))
+        {
+            MovementSystem.AskSplice(ref n, cold);
+            return;
+        }
+
+        cold.SplicePath = null;
+        n.Flags |= (ushort)MoveFlags.NeedPath;
     }
 
     // ---- What the route must suit
@@ -642,8 +832,9 @@ static class GroupRoutes
     }
 
     /// <summary>
-    /// Walks the largest member's body along the front's path a short way ahead with the game's own step rules. Where it would be stopped, the group
-    /// is led round the spot before anyone gets there, when there is a way round.
+    /// Walks the largest member's body along the front's path a short way ahead with the game's own step rules: one ghost out to the set distance, the
+    /// others evenly between it and the front along the path, so what changes behind the first is found too. Where one would be stopped, the group is
+    /// led round the spot before anyone gets there, when there is a way round.
     /// </summary>
     static void LookAhead(MovementSystem movement, World world, Group group)
     {
@@ -653,101 +844,139 @@ static class GroupRoutes
         int slot = front.Id.Slot;
         ref var n = ref world.Characters.Next[slot];
         var cold = world.Characters.Cold(slot)!;
-        if ((n.Flags & (ushort)(MoveFlags.NeedPath | MoveFlags.Pending)) != 0) return;
+        if ((n.Flags & (ushort)(MoveFlags.NeedPath | MoveFlags.Pending)) != 0 || n.PathCursor >= cold.Path.Length) return;
 
         if (!ReferenceEquals(group.Checked, cold.Path))
         {
+            if (group.Checked is { } before && !group.ScoutDue) KeepGhosts(group, before, n.Position, cold.Path);
+            else group.Ghosts.Clear();
             group.Checked = cold.Path;
-            group.CheckCursor = n.PathCursor;
-            group.CheckAt = n.Position;
-            group.CheckStuck = 0;
-            group.CheckTurned = -1;
+            group.CheckLengths = Ghost.Lengths(cold.Path);
+            // The scout goes on along the new path where it is the same way.
+            if (group.Scout is { } old && !old.MoveOnto(n.Position, cold.Path)) group.Scout = null;
         }
 
-        float radius = 0;
+        group.CheckFront = n.PathCursor;
+        while (group.Ghosts.Count < GhostCount) group.Ghosts.Add(new Ghost(n.Position, n.PathCursor));
+        if (group.Ghosts.Count > GhostCount) group.Ghosts.RemoveRange(GhostCount, group.Ghosts.Count - GhostCount);
+
+        float radius = 0, fastest = 0;
         foreach (var m in group.Members)
-            if (Active(world, m, out int s)) radius = MathF.Max(radius, CombatSteering.Radius(world.Characters.Cold(s)!));
+        {
+            if (!Active(world, m, out int s)) continue;
+
+            radius = MathF.Max(radius, CombatSteering.Radius(world.Characters.Cold(s)!));
+            fastest = MathF.Max(fastest, world.Characters.Next[s].MaxSpeed);
+        }
+
+        group.CheckRadius = radius;
 
         // Far enough for the new route to be there in time at any game speed.
-        float reach = MathF.Max(CheckReach, n.MaxSpeed * nav.GameSpeed * 0.5f);
-        int end = Math.Min(cold.PathExact, cold.Path.Length);
-        for (int k = 0; k < CheckSteps && group.CheckCursor < end; k++)
+        float reach = Reach(n.MaxSpeed, nav);
+        var from = n.Position;
+        var path = cold.Path;
+        int end = Math.Min(cold.PathExact, path.Length);
+
+        var far = group.Ghosts[0];
+        for (int k = 0; k < CheckSteps && far.Cursor < end && !Beyond(far); k++)
+            if (Stopped(far, CheckStep)) return;
+
+        // The detailed part ends short of the set distance: the next stretch is asked for now if the ground there is loaded, not once the group is there.
+        if (far.Cursor >= end && end > 0 && end < path.Length && !Beyond(far) && world.Tick >= group.ExtendTick)
         {
-            if (Vector3.DistanceSquared(group.CheckAt, n.Position) > reach * reach) return;
-
-            var target = cold.Path[group.CheckCursor];
-            var way = new Vector2(target.X - group.CheckAt.X, target.Z - group.CheckAt.Z);
-            float left = way.Length();
-            if (left <= 1)
+            group.ExtendTick = world.Tick + (long)(ExtendSeconds / world.TickSeconds);
+            float planned = group.CheckLengths[end - 1] - Ghost.Way(path, group.CheckLengths, n.PathCursor, from);
+            if (AskPast(nav, ref n, cold, end, planned))
             {
-                group.CheckCursor++;
-                group.CheckStuck = 0;
-                continue;
+                Lead(movement, world, nav, group, front, slot, ref n, cold);
+                group.Extends = true;
+                return;
+            }
+        }
+
+        float start = Ghost.Way(path, group.CheckLengths, n.PathCursor, from), length = far.Way(path, group.CheckLengths) - start;
+        for (int i = 1; i < group.Ghosts.Count; i++)
+        {
+            var ghost = group.Ghosts[i];
+            float to = start + length * (group.Ghosts.Count - i) / group.Ghosts.Count;
+            for (int k = 0; k < CheckSteps && ghost.Cursor < end; k++)
+            {
+                float left = to - ghost.Way(path, group.CheckLengths);
+                if (left < CheckStep) break;
+                if (Stopped(ghost, CheckStep)) return;
+            }
+        }
+
+        if (!SendsScout) (group.Scout, group.ScoutDue) = (null, false);
+        else if (group.ScoutDue && front.Version == group.Version && !front.Astray)
+        {
+            group.Scout = new Ghost(from, n.PathCursor);
+            group.ScoutDue = false;
+        }
+
+        if (group.Scout is not { } scout) return;
+
+        for (scout.Budget += fastest * ScoutSpeed * world.TickSeconds; scout.Budget >= CheckStep; scout.Budget -= CheckStep)
+        {
+            if (scout.Cursor >= end || Beyond(scout))
+            {
+                group.Scout = null;
+                return;
             }
 
-            var step = way / left * MathF.Min(CheckStep, left);
-            var slid = nav.Slide(group.CheckAt, step, radius);
-            var at = group.CheckAt + new Vector3(slid.X, 0, slid.Y);
-            bool stands = nav.TryStand(at.X, at.Z, group.CheckAt.Y, out float y);
-            float gained = left - Vector2.Distance(new(target.X, target.Z), new(at.X, at.Z));
-            if (stands) group.CheckAt = at with { Y = y };
-            group.CheckStuck = stands && gained > 0.3f ? Math.Max(0, group.CheckStuck - 1) : group.CheckStuck + 1;
-            if (group.CheckStuck < 6) continue;
+            if (Stopped(scout, CheckStep)) return;
+        }
 
-            // Rubbing along the corner itself is no block: a walker turns for the next point there.
-            if (left <= radius + 25 && group.CheckCursor + 1 < end && group.CheckTurned != group.CheckCursor)
-            {
-                group.CheckStuck = 0;
-                group.CheckTurned = ++group.CheckCursor;
-                continue;
-            }
+        bool Beyond(Ghost ghost) => Vector3.DistanceSquared(ghost.At, from) > reach * reach;
 
-            // A body pushed against an edge slips past it to one side.
-            if (Sidestep(nav, group.CheckAt, way / left, radius) is { } beside)
-            {
-                group.CheckAt = beside;
-                group.CheckStuck = 0;
-                continue;
-            }
+        // One step; true: it found a new spot that stops the largest member, and a way round is being looked for.
+        bool Stopped(Ghost ghost, float step)
+        {
+            if (ghost.Step(nav, path, end, radius, step) is not { } spot || !AddSnag(group, spot)) return false;
 
-            var spot = group.CheckAt + new Vector3(way.X / left, 0, way.Y / left) * radius;
-            group.CheckAt = target;
-            group.CheckStuck = 0;
-            group.CheckCursor++;
-            if (!AddSnag(group, spot)) continue;
-
+            ref var hot = ref world.Characters.Next[slot];
             Log($"the way ahead of {cold.Name} would stop the largest member at {spot.X:0}, {spot.Z:0}: looking for a way round");
-            Lead(movement, world, nav, group, front, slot, ref n, cold, Rest(n, cold));
-            return;
+            Lead(movement, world, nav, group, front, slot, ref hot, cold, Rest(hot, cold));
+            return true;
         }
     }
 
-    /// <summary>A place up to about a body to the side of <paramref name="at"/> from which the way on is free; null: none.</summary>
-    static Vector3? Sidestep(NavmeshWalkability nav, Vector3 at, Vector2 way, float radius)
+    /// <summary>
+    /// Takes the ghosts onto a new path: each goes on where it is as far as the way is the one already tested, and one past that goes back to where the
+    /// new way begins.
+    /// </summary>
+    static void KeepGhosts(Group group, Vector3[] before, Vector3 from, Vector3[] path)
     {
-        for (float side = 3; side <= radius + 3; side += 3)
-            foreach (int sign in (ReadOnlySpan<int>)[1, -1])
-            {
-                var across = new Vector2(-way.Y, way.X) * side * sign;
-                if (!Step(ref at, across, side * 0.7f, out var beside)) continue;
+        const float same = 15;
+        Vector3[] way = [from, .. path];
+        int good = Math.Min(group.CheckFront, before.Length);
+        var fork = from;
+        while (good < before.Length && Keeps(before.AsSpan(good, 1), way, same)) fork = before[good++];
 
-                var on = beside;
-                bool free = true;
-                for (int k = 0; k < 4 && free; k++) free = Step(ref on, way * CheckStep, CheckStep * 0.7f, out on);
-                if (free) return beside;
-            }
-
-        return null;
-
-        bool Step(ref Vector3 from, Vector2 step, float least, out Vector3 to)
+        for (int i = group.Ghosts.Count - 1; i >= 0; i--)
         {
-            var slid = nav.Slide(from, step, radius);
-            to = from + new Vector3(slid.X, 0, slid.Y);
-            if (Vector2.Dot(slid, Vector2.Normalize(step)) < least || !nav.TryStand(to.X, to.Z, from.Y, out float y)) return false;
-
-            to.Y = y;
-            return true;
+            var ghost = group.Ghosts[i];
+            // The leg to a point off the new way is new too, unless the ghost still stands on both.
+            if (ghost.Cursor > good || ghost.Cursor == good && !Keeps([ghost.At], way, same)) ghost.At = fork;
+            if (!ghost.MoveOnto(from, path)) ghost.Restart(from);
         }
+    }
+
+    /// <summary>The ghosts of each group still walking, and the size they are tested for.</summary>
+    internal static Ghosts.Ghost[] GhostsOf(World world, List<Group> groups)
+    {
+        var shown = new List<Ghosts.Ghost>();
+        if (!ChecksAhead) return [];
+
+        foreach (var group in groups)
+        {
+            if (group.Checked is null || Front(world, group) is null) continue;
+
+            for (int i = 0; i < group.Ghosts.Count; i++) shown.Add(new($"ghost{group.Id}.{i}", group.Ghosts[i].At, group.CheckRadius));
+            if (group.Scout is { } scout) shown.Add(new($"ghost{group.Id}.scout", scout.At, group.CheckRadius));
+        }
+
+        return [.. shown];
     }
 
     /// <summary>Asks for the way again when the group's speed in water, against its speed on land, has changed since the route was planned.</summary>

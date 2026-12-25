@@ -28,13 +28,17 @@ sealed class SearchRules
         finally { s_current = before; }
     }
 
-    [HarmonyPatch(typeof(NavQuery), nameof(NavQuery.Relax))]
-    static class RelaxPatch
+    [HarmonyPatch(typeof(NavQuery), nameof(NavQuery.Portal))]
+    public static class PortalPatch
     {
-        static bool Prefix(NavQuery __instance, NavQuery.Node from, int edge, NavRef to) => s_current is not { } rules || rules.Allows(__instance, from.Ref, edge, to);
+        // The crossing itself, which has been the same since 0.46.0, not the search round it, whose nodes changed in 0.48.0.
+        static void Postfix(NavQuery __instance, NavRef to, Vector3 left, Vector3 right, ref bool __result)
+        {
+            if (__result && s_current is { } rules) __result = rules.Allows(__instance, to, left, right);
+        }
     }
 
-    bool Allows(NavQuery query, NavRef from, int edge, NavRef to)
+    bool Allows(NavQuery query, NavRef to, Vector3 left, Vector3 right)
     {
         var mesh = query.World.Mesh(to.Zone);
         if (Buildings.Count > 0 && mesh.BuildingOf is { } of && of[to.Polygon] is var b and >= 0 && Buildings.Contains(mesh.BuildingIds![b]))
@@ -43,7 +47,7 @@ sealed class SearchRules
 
         bool near = false;
         foreach (var s in Snags) near |= mesh.DistanceXz(to.Polygon, s.X, s.Z) <= SnagReach;
-        if (!near || !query.Portal(from, edge, to, out var left, out var right, out _, out _)) return true;
+        if (!near) return true;
 
         var (a, c) = (new Vector2(left.X, left.Z), new Vector2(right.X, right.Z));
         if (Vector2.Distance(a, c) > WideCrossing) return true;

@@ -30,7 +30,9 @@ sealed record Trunk(Vector3[] Points, int Exact, int Version)
         if (old is not null)
         {
             int leg = old.Nearest(head[0], out _, out float distance);
-            if (distance < 100)
+            // A leader who stands before where the old route began starts the new one: going there first would turn the route back on itself.
+            bool before = leg == 1 && SegmentDistance(Flat(head[0]), Flat(old.Points[0]), Flat(old.Points[1]), out float t) >= 0 && t == 0;
+            if (distance < 100 && !before)
             {
                 float length = Vector2.Distance(Flat(old.Points[leg - 1]), Flat(head[0]));
                 int first = leg - 1;
@@ -82,11 +84,11 @@ sealed record Trunk(Vector3[] Points, int Exact, int Version)
 
     /// <summary>
     /// How far along the route the point nearest <paramref name="at"/> lies. Where the route comes back beside itself, the place nearest
-    /// <paramref name="last"/>, the one found before.
+    /// <paramref name="last"/>, the one found before, unless the member has clearly left that one.
     /// </summary>
     public float Along(Vector3 at, float? last)
     {
-        const float beside = 40;
+        const float beside = 40, most = 100;
         var p = Flat(at);
         float length = 0, best = float.MaxValue, found = 0;
         for (int i = 1; i < Points.Length; i++)
@@ -96,7 +98,7 @@ sealed record Trunk(Vector3[] Points, int Exact, int Version)
             float off = SegmentDistance(p, a, b, out float t);
             // Those behind where the route begins are that much farther back.
             float along = i == 1 && t == 0 ? -off : length + leg * t;
-            float score = last is { } before ? off + MathF.Max(0, MathF.Abs(along - before) - beside) : off;
+            float score = last is { } before ? off + Math.Clamp(MathF.Abs(along - before) - beside, 0, most) : off;
             if (score < best) (best, found) = (score, along);
             length += leg;
         }

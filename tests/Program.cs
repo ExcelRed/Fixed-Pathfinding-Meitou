@@ -12,9 +12,9 @@ using Meitou.Simulation.Movement;
 using Meitou.Simulation.Navigation;
 using Meitou.Simulation.Player;
 
-GroupRoutes.Install(new Harmony("tests"));
+Parts.Log = s => { if (args.Contains("-v") || s.Contains("turned off")) Console.WriteLine("    " + s); };
+Parts.Install(new Harmony("tests"));
 new Harmony("snag").CreateClassProcessor(typeof(Snag)).Patch();
-GroupRoutes.Log = s => { if (args.Contains("-v")) Console.WriteLine("    " + s); };
 int failed = 0;
 if (args.Contains("-p")) { Scenarios.Probe(); return 0; }
 foreach (var (name, run) in Scenarios.All)
@@ -22,11 +22,11 @@ foreach (var (name, run) in Scenarios.All)
     if (args.FirstOrDefault(a => a[0] != '-') is { } only && !name.Contains(only)) continue;
     foreach (bool on in args.Contains("-m") ? new[] { true } : [false, true])
     {
-        GroupRoutes.Enabled = on;
+        Options.OneRoute = on;
         Rig.Milliseconds.Clear();
         string result;
         bool ok;
-        try { (ok, result) = run(); }
+        try { (ok, result) = run(); ok &= Parts.AllWork; }
         catch (Exception e) { (ok, result) = (false, e.ToString()); }
         Console.WriteLine($"{(on ? "mod " : "game")} {(ok ? "ok  " : "FAIL")} {name}: {result}");
         if (args.Contains("-t"))
@@ -334,20 +334,10 @@ static class Scenarios
             string s = rig.Sides(open.X0 + 1930, open.Z0 + 1800);
             return (Same(s) && rig.Arrived(open.At(3600, 2000)), $"arrived {rig.Arrived(open.At(3600, 2000))}, sides {s}");
         }),
-        ("a spot on the way snags the large one", () =>
-        {
-            var m = new Map().Box(1900, 1200, 1960, 1985).Box(1900, 2015, 1960, 2600).Box(1900, 2630, 1960, 4600);
-            using var rig = new Rig(m.Build(), Pack(m, 800, 2000), race: i => i == 7 ? Rig.Race("garru", 7) : Rig.Race("human"));
-            Snag.At = m.At(1930, 2000);
-            try
-            {
-                rig.Order(m.At(3000, 2000));
-                rig.Run(1500);
-            }
-            finally { Snag.At = null; }
-            string s = rig.Sides(m.X0 + 1930, m.Z0 + 2300);
-            return (rig.Trails.All(t => t.First(p => p.X > m.X0 + 1930).Z > m.Z0 + 2500) && rig.Arrived(m.At(3000, 2000)), $"arrived {rig.Arrived(m.At(3000, 2000))}, gap taken {string.Join(",", rig.Trails.Select(t => (t.First(p => p.X > m.X0 + 1930).Z - m.Z0).ToString("0")))}");
-        }),
+        ("a spot on the way snags the large one", () => Snagged(40)),
+        ("a snag, checked 20 m ahead", () => Snagged(20)),
+        ("a snag, checked 100 m ahead", () => Snagged(100)),
+        ("a snag, checked 400 m ahead", () => Snagged(400)),
         ("a long trip over ground that loads on the way", () => Long(sync: true)),
         ("the same with searches on their own threads", () => Long(sync: false)),
         ("a long trip by road", () => Long(sync: true, road: true)),
@@ -363,8 +353,34 @@ static class Scenarios
         ("group speed: one is held up for 4 s", () => Paced(i => 200 + i * 5, i => i * 12, held: true)),
         ("pack garru: beside the squad", () => Garru(0, 20)),
         ("pack garru: beside the squad, slow to speed up", () => Garru(0, 4)),
+        ("ghosts: one for each group", () =>
+        {
+            Ghosts.Show = true;
+            var m = new Map();
+            using var rig = new Rig(m.Build(), Pack(m, 800, 1000, 4).Concat(Pack(m, 800, 3000, 4)), race: i => i == 7 ? Rig.Race("garru", 7) : Rig.Race("human"));
+            rig.Order(m.At(3800, 2000));
+            rig.Run(120);
+            var seen = GroupRoutes.GhostsOf(rig.World, [.. GroupRoutes.GroupsOf(rig.World)]);
+            float front = Enumerable.Range(0, 8).Max(i => rig.Pos(i).X);
+            var places = Ghosts.Places([], seen, 1).ToList();
+            rig.Run(1500);
+            int after = GroupRoutes.GhostsOf(rig.World, [.. GroupRoutes.GroupsOf(rig.World)]).Length;
+            return (seen.Length == 2 && seen.Max(g => g.Radius) == 7 && seen.All(g => g.At.X > front + 300) && places.Count == 2 && after == 0,
+                $"{seen.Length} shown, {string.Join(" and ", seen.Select(g => $"{(g.At.X - front) / 10:0} m ahead with radius {g.Radius}"))}; {after} after arriving");
+        }),
+        ("ghosts: five on a winding path, and a scout", Spaced),
+        ("ghosts: along a road, 100 m", () => OnRoad(100)),
+        ("ghosts: along a road, 300 m", () => OnRoad(300)),
+        ("zones: those the ghosts need", () => Zones(false)),
+        ("zones: those the ghosts need, by road", () => Zones(true)),
+        ("ghosts: the way is cut behind the farthest, 1 ghost", () => Cut(1)),
+        ("ghosts: the way is cut behind the farthest, 5 ghosts", () => Cut(5)),
+        ("run: fast members pull ahead", () => Running(true)),
+        ("run: held back with the setting off", () => Running(false)),
         ("pack garru: same acceleration", () => Garru(0, 4, same: true)),
         ("pack garru: very slow to speed up", () => Garru(0, 2)),
+        ("pack garru: beside the squad, most slowdown 100% at 20 m", () => Tuned(100, 20)),
+        ("pack garru: beside the squad, no slowdown", () => Tuned(0, 40)),
         ("pack garru: 40 m behind when ordered", () => Garru(400, 20)),
         ("group speed: the slowest is held up for 4 s", () => Paced(i => i == 3 ? 180 : 268, i => i * 12, held: true)),
         ("group speed: one is boxed in", () =>
@@ -438,6 +454,183 @@ static class Scenarios
         return (rig.Arrived(goal, 120) && (held ? spreads.Skip(t - 90).Min() < spreads.Max() / 2 : end < 130), $"first to last {start / 10:0} m at the start, {middle / 10:0} m midway, {end / 10:0} m late, {t} ticks");
     }
 
+    /// <summary>Two walls to wind round: the ghosts' spacing along the way, and the scout's trip on the order.</summary>
+    static (bool, string) Spaced()
+    {
+        (Options.GhostCount, Options.SendsScout, Options.CheckMetres) = (5, true, 150);
+        try
+        {
+            var m = new Map().Box(1300, 1000, 1360, 2600).Box(1800, 1500, 1860, 4600);
+            using var rig = new Rig(m.Build(), Pack(m, 800, 2000));
+            rig.Order(m.At(3800, 2000));
+            int sent = 0, gone = 0;
+            float scouted = 0, uneven = 0;
+            Vector3? last = null;
+            for (int t = 1; t <= 1100; t++)
+            {
+                rig.Run(1);
+                if (GroupRoutes.GroupsOf(rig.World).FirstOrDefault() is not { Ghosts.Count: 5 } g) continue;
+
+                if (g.Scout is { } scout)
+                {
+                    if (sent == 0) sent = t;
+                    if (last is { } l) scouted += Vector3.Distance(l, scout.At);
+                    last = scout.At;
+                }
+                else if (sent > 0 && gone == 0) gone = t;
+
+                if (t < sent + 60 || sent == 0 || g.Checked is null) continue;
+
+                var ways = g.Ghosts.Select(x => x.Way(g.Checked!, g.CheckLengths)).ToList();
+                float gap = (ways[0] - ways[4]) / 4;
+                for (int i = 1; i < 5; i++) uneven = MathF.Max(uneven, MathF.Abs(ways[i - 1] - ways[i] - gap));
+            }
+
+            float speed = scouted / Math.Max(1, gone - sent) * 30, top = Enumerable.Range(0, 8).Max(i => rig.World.Characters.Next[rig.Ids[i].Slot].MaxSpeed);
+            return (sent > 0 && gone > sent && uneven < 15 && MathF.Abs(speed / top - 1.5f) < 0.15f,
+                $"spacing off by at most {uneven / 10:0.0} m; scout sent at tick {sent}, gone at {gone}, {speed / top:0.00} times the top speed over {scouted / 10:0} m");
+        }
+        finally { (Options.GhostCount, Options.SendsScout, Options.CheckMetres) = (1, false, 100); }
+    }
+
+    /// <summary>A long trip where only the zones asked for load, each some seconds later: how far the farthest ghost keeps ahead at 400 m.</summary>
+    static (bool, string) Zones(bool road)
+    {
+        Options.CheckMetres = 400;
+        try
+        {
+            var m = new Map();
+            using var rig = new Rig(s_strip[0], Pack(m, 800, 2000), speed: _ => 268);
+            if (road)
+            {
+                var points = Enumerable.Range(0, 27).Select(k => m.At(600 + k * 600, 2000 + 1200 * MathF.Sin(k * MathF.PI / 26))).ToList();
+                rig.Nav.Roads = new Meitou.Simulation.Towns.RoadNetwork([new("road", 80, 1, 2, 16500, points)]);
+                for (int i = 0; i < 8; i++) rig.Cold(i).RoadPreference = 0.3f;
+            }
+            var goal = m.At(4608 * 3 + 2000, 2000);
+            rig.Order(goal);
+            var asked = new Dictionary<int, int>();
+            var ahead = new List<float>();
+            for (int t = 0; t < 3000 && !rig.Arrived(goal, 30); t++)
+            {
+                rig.Run(1);
+                foreach (var z in rig.Nav.RouteZones(TimeSpan.FromSeconds(30)).Distinct().Where(z => z.Y == Map.Zone.Y)) asked.TryAdd(z.X - Map.Zone.X, t);
+                for (int k = 1; k < 4; k++)
+                {
+                    if (!asked.TryGetValue(k, out int at) || t != at + 90) continue;
+
+                    rig.Nav.SetWorld(rig.Nav.World.With(s_strip[k]));
+                    rig.World.Commands.Enqueue(new RepathCommand { Zones = new HashSet<ZoneCoordinate> { new(Map.Zone.X + k, Map.Zone.Y) }, Tick = rig.World.Tick });
+                }
+
+                float front = Enumerable.Range(0, 8).Max(i => rig.Pos(i).X);
+                if (t > 150 && goal.X - front > 4200 && GroupRoutes.GroupsOf(rig.World).FirstOrDefault() is { Ghosts.Count: > 0 } g)
+                    ahead.Add(Vector3.Distance(g.Ghosts[0].At, rig.Pos(Enumerable.Range(0, 8).MaxBy(i => rig.Pos(i).X))));
+            }
+
+            ahead.Sort();
+            return (rig.Arrived(goal, 30) && ahead.Count > 0 && ahead[ahead.Count / 20] > 2000, $"arrived {rig.Arrived(goal, 30)}; zones asked for at ticks {string.Join(", ", asked.OrderBy(a => a.Key).Select(a => $"{a.Key}: {a.Value}"))}; "
+                + $"farthest ghost {ahead[0] / 10:0} m ahead at least, {ahead[ahead.Count / 20] / 10:0} m in 95% of the time, {ahead[ahead.Count / 2] / 10:0} m mostly");
+        }
+        finally { Options.CheckMetres = 100; }
+    }
+
+    /// <summary>A road trip over loaded ground: how far ahead of the front the farthest ghost is, along the way.</summary>
+    static (bool, string) OnRoad(int metres)
+    {
+        (Options.CheckMetres, Options.SendsScout) = (metres, true);
+        try
+        {
+            var m = new Map();
+            using var rig = new Rig(null, Pack(m, 800, 2000), speed: _ => 268);
+            rig.Nav.SetWorld(s_strip.Aggregate(NavWorld.Empty, (w, z) => w.With(z)));
+            var points = Enumerable.Range(0, 27).Select(k => m.At(600 + k * 600, 2000 + 1200 * MathF.Sin(k * MathF.PI / 26))).ToList();
+            rig.Nav.Roads = new Meitou.Simulation.Towns.RoadNetwork([new("road", 80, 1, 2, 16500, points)]);
+            for (int i = 0; i < 8; i++) rig.Cold(i).RoadPreference = 0.3f;
+            rig.Order(m.At(4608 * 3 + 2000, 2000));
+            var ahead = new List<float>();
+            int scouts = 0;
+            Ghost? last = null;
+            for (int t = 0; t < 1200; t++)
+            {
+                rig.Run(1);
+                if (GroupRoutes.GroupsOf(rig.World).FirstOrDefault() is not { Ghosts.Count: > 0 } g) continue;
+                if (g.Scout is { } s && s != last) (last, scouts) = (s, scouts + 1);
+                if (t > 60) ahead.Add(Vector3.Distance(g.Ghosts[0].At, rig.Pos(Enumerable.Range(0, 8).MaxBy(i => rig.Pos(i).X))));
+            }
+
+            ahead.Sort();
+            return (ahead[ahead.Count / 20] > metres * 7, $"farthest ghost {ahead[0] / 10:0} m ahead at least, {ahead[ahead.Count / 20] / 10:0} m in 95% of the time, {ahead[ahead.Count / 2] / 10:0} m mostly; {scouts} scouts");
+        }
+        finally { (Options.CheckMetres, Options.SendsScout) = (100, false); }
+    }
+
+    /// <summary>A spot starts to stop the large one after the farthest ghost has passed it: how far off the front is when the group turns away.</summary>
+    static (bool, string) Cut(int ghosts)
+    {
+        (Options.GhostCount, Options.SendsScout) = (ghosts, true);
+        var m = new Map().Box(1900, 1200, 1960, 1985).Box(1900, 2015, 1960, 2600).Box(1900, 2630, 1960, 4600);
+        using var rig = new Rig(m.Build(), Pack(m, 800, 2000), race: i => i == 7 ? Rig.Race("garru", 7) : Rig.Race("human"));
+        try
+        {
+            rig.Order(m.At(3000, 2000));
+            float front = 0, found = -1;
+            int scouts = 0;
+            Ghost? last = null;
+            for (int t = 0; t < 1500; t++)
+            {
+                rig.Run(1);
+                front = Enumerable.Range(0, 8).Max(i => rig.Pos(i).X) - m.X0;
+                var g = GroupRoutes.GroupsOf(rig.World).FirstOrDefault();
+                if (g?.Scout is { } s && s != last) (last, scouts) = (s, scouts + 1);
+                if (Snag.At is null && g is not null && found < 0 && front > 1100) Snag.At = m.At(1930, 2000);
+                if (found < 0 && g?.Snags.Count > 0) found = 1930 - front;
+            }
+
+            return (rig.Arrived(m.At(3000, 2000)) && (ghosts == 1 || found > 200), $"found {found / 10:0} m before it, {scouts} scouts sent, arrived {rig.Arrived(m.At(3000, 2000))}");
+        }
+        finally
+        {
+            Snag.At = null;
+            (Options.GhostCount, Options.SendsScout) = (1, false);
+        }
+    }
+
+    static (bool, string) Snagged(int metres)
+    {
+        Options.CheckMetres = metres;
+        var m = new Map().Box(1900, 1200, 1960, 1985).Box(1900, 2015, 1960, 2600).Box(1900, 2630, 1960, 4600);
+        using var rig = new Rig(m.Build(), Pack(m, 800, 2000), race: i => i == 7 ? Rig.Race("garru", 7) : Rig.Race("human"));
+        Snag.At = m.At(1930, 2000);
+        try
+        {
+            rig.Order(m.At(3000, 2000));
+            rig.Run(1500);
+        }
+        finally { Snag.At = null; }
+        string s = rig.Sides(m.X0 + 1930, m.Z0 + 2300);
+        return (rig.Trails.All(t => t.First(p => p.X > m.X0 + 1930).Z > m.Z0 + 2500) && rig.Arrived(m.At(3000, 2000)), $"arrived {rig.Arrived(m.At(3000, 2000))}, gap taken {string.Join(",", rig.Trails.Select(t => (t.First(p => p.X > m.X0 + 1930).Z - m.Z0).ToString("0")))}");
+    }
+
+    /// <summary>Four fast and four slow members on one order in Run: how far each kind gets in 10 s.</summary>
+    static (bool, string) Running(bool free)
+    {
+        Options.FreeRun = free;
+        var m = new Map().Box(2000, 0, 2060, 1500);
+        using var rig = new Rig(m.Build(), Pack(m, 500, 2000), speed: i => i < 4 ? 220 : 130);
+        for (int i = 0; i < 8; i++) (rig.Cold(i).RunSpeed, rig.Cold(i).SpeedGroup) = (SpeedMode.Free, -1);
+        rig.Order(m.At(4300, 2000));
+        rig.Run(300);
+        float fast = Enumerable.Range(0, 4).Average(i => rig.Pos(i).X - m.X0 - 506), slow = Enumerable.Range(4, 4).Average(i => rig.Pos(i).X - m.X0 - 506);
+        return (free == fast > 2000, $"in 10 s the fast went {fast / 10:0} m, the slow {slow / 10:0} m (at top speed 220 and 130)");
+    }
+
+    static (bool, string) Tuned(int most, int at)
+    {
+        (Options.MostSlowdown, Options.MostSlowdownMetres) = (most, at);
+        return Garru(0, 4);
+    }
+
     /// <summary>Six people and two slow Garru that start <paramref name="behind"/> units behind them, round a few corners.</summary>
     static (bool, string) Garru(float behind, float acceleration, bool same = false)
     {
@@ -455,7 +648,9 @@ static class Scenarios
             gaps.Add(Enumerable.Range(0, 6).Average(i => rig.Pos(i).X) - Math.Min(rig.Pos(6).X, rig.Pos(7).X));
         }
 
-        return (gaps[^1] < 150, $"Garru behind by, m each 3 s: {string.Join(" ", gaps.Where((_, k) => k % 90 == 0).Select(g => $"{g / 10:0}"))}; at the end {gaps[^1] / 10:0}, {gaps.Count} ticks");
+        // Nobody runs off either: the people arrive within 30 m of each other.
+        float first = Enumerable.Range(0, 6).Max(i => rig.Pos(i).X), last = Enumerable.Range(0, 6).Min(i => rig.Pos(i).X);
+        return (gaps[^1] < 150 && first - last < 300, $"people within {(first - last) / 10:0} m; Garru behind by, m each 3 s: {string.Join(" ", gaps.Where((_, k) => k % 90 == 0).Select(g => $"{g / 10:0}"))}; at the end {gaps[^1] / 10:0}, {gaps.Count} ticks");
     }
 
     static (bool, string) House(bool animal, bool wayRound, string expected)
