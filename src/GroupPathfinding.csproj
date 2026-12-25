@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- A MeitouClient code mod. Release output is the mod folder: copy it to <Kenshi>/mods/GroupPathfinding/. -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <AssemblyName>GroupPathfinding</AssemblyName>
+    <RootNamespace>GroupPathfinding</RootNamespace>
+    <Version>0.4.0</Version>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <MeitouPublicized>true</MeitouPublicized>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <DebugType>embedded</DebugType>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <OutputPath>bin/$(Configuration)/GroupPathfinding/</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Meitou.References" Version="0.47.1" />
+    <InternalsVisibleTo Include="GroupPathfinding.Tests" />
+    <None Include="meitou.json;GroupPathfinding.mod" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

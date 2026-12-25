@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Loads a built mod folder (argument) with the game's own mod loader; exit code = wrong outcomes. MeitouGameDir: a MeitouClient 0.47.1 folder, whose assemblies the tests run on. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <MeitouPublicized>true</MeitouPublicized>
+    <TieredCompilation>false</TieredCompilation>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <MeitouGameDir Condition="'$(MeitouGameDir)' == ''">$(MEITOU_GAME_DIR)</MeitouGameDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Meitou.References" Version="0.47.1" />
+    <None Include="$(MeitouGameDir)/*.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
