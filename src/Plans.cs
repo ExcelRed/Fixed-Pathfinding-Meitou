@@ -38,48 +38,77 @@ abstract class Plan
 }
 
 /// <summary>What a route must suit: the members' sizes (largest first), the slowest member's water costs, the closed buildings and the known snags.</summary>
-sealed record Needs(float[] Radii, WaterCost Water, IReadOnlySet<string> Barred, Vector3[] Snags, WayMemory Memory)
+sealed record Needs(float[] Radii, WaterCost Water, IReadOnlySet<string> Barred, Snag[] Snags, WayMemory Memory)
 {
     /// <summary>
-    /// A route for the largest member that has one. A route through a building that keeps a member out is swapped for one round it when there is one.
+    /// A route for the largest member that has one; the larger ones then go along it as far as they can. A route through a building that keeps a member
+    /// out is swapped for one round it when there is one.
     /// </summary>
     /// <remarks>
     /// A search that runs into a dead end is made again with it remembered, so the group turns before it walks in; and it stays remembered.
     /// </remarks>
-    public PathResult? Route(NavmeshWalkability nav, PathRequest r, bool roads)
+    /// <param name="current">The route the group is on, when nothing blocks it: another is only taken for a real gain. Null: any.</param>
+    /// <param name="stretch">Only the next stretch of a route: the largest member has to get there, else the whole way is asked for.</param>
+    public PathResult? Route(NavmeshWalkability nav, PathRequest r, bool roads, PathResult? current = null, bool stretch = false)
     {
         PathResult? found = null;
+        float size = 0;
+        foreach (float radius in stretch ? Radii.Take(1) : Radii)
+        {
+            if (Planned(nav, r, roads, radius, out bool deadEnd) is not { } route) continue;
+            // For the largest even a way that only goes on into the unknown, unless a smaller member has a better one.
+            if (found is null || !deadEnd) (found, size) = (route, radius);
+            if (!deadEnd) break;
+        }
+
+        if (found is null) return null;
+
+        found = Refine(nav, found, NavAdapter.AgentFor(size, Water, 0));
+        return current is not null && Parts.Loyalty.Works ? Loyalty.Choose(nav, this, current, found, size) : found;
+    }
+
+    /// <summary>The route for one size, planned again round each dead end it runs into. <paramref name="deadEnd"/>: the last one still ends in one.</summary>
+    PathResult? Planned(NavmeshWalkability nav, PathRequest r, bool roads, float radius, out bool deadEnd)
+    {
+        PathResult? found = null;
+        deadEnd = false;
         for (int k = 0; k < 4; k++)
         {
             int known = Memory.Version;
+            Vector3? shortOf = null;
             var next = ZonesAhead.WithRoad(GroupRoutes.RoadStretch(nav),
-                () => Memory.Use(() => Search(nav, r, roads && !Memory.OffRoads, Memory.OffRoads ? 0 : r.RoadPreference)));
-            found = next ?? found;
-            if (next is null || Memory.Version == known || !next.IsProvisional) break;
+                () => Memory.Use(nav, radius, () => Search(nav, r, roads && !Memory.OffRoads, Memory.OffRoads ? 0 : r.RoadPreference, radius), out shortOf));
+            if (next is null) break;
+
+            found = next;
+            deadEnd = shortOf is { } end && next.IsProvisional && Plan.Meets(next.Points[Math.Max(0, next.Exact - 1)], end);
+            // A road known to be shut from an earlier trip.
+            if (!Memory.OffRoads && r.RoadWaypoints is null && next.RoadWaypoints is { } road && Memory.ShutsRoad(nav, road, radius))
+            {
+                Memory.OffRoads = true;
+                continue;
+            }
+
+            if (Memory.Version == known || !next.IsProvisional) break;
             if (next.RoadWaypoints is not null) Memory.OffRoads = true;
         }
 
         return found;
     }
 
-    PathResult? Search(NavmeshWalkability nav, PathRequest r, bool roads, float roadPreference)
+    PathResult? Search(NavmeshWalkability nav, PathRequest r, bool roads, float roadPreference, float radius)
     {
-        PathResult? found = null;
-        float radius = 0;
-        foreach (float size in Radii)
-        {
-            radius = size;
-            var agent = NavAdapter.AgentFor(size, Water, roadPreference);
-            found = roads && r.RoadWaypoints is { } stops
-                ? nav.ContinueRoad(r.From, r.To, stops, r.RoadStartIndex, r.RoadExitChecked, agent)
-                : nav.FindPath(r.From, r.To, agent);
-            if (found is { Found: true, IsDeadEnd: false }) break;
-        }
-
-        return found is { Found: true, IsDeadEnd: false } ? Refine(nav, found, NavAdapter.AgentFor(radius, Water, 0)) : null;
+        var agent = NavAdapter.AgentFor(radius, Water, roadPreference);
+        var found = roads && r.RoadWaypoints is { } stops
+            ? nav.ContinueRoad(r.From, r.To, stops, r.RoadStartIndex, r.RoadExitChecked, agent)
+            : nav.FindPath(r.From, r.To, agent);
+        return found is { Found: true, IsDeadEnd: false } ? found : null;
     }
 
-    /// <summary>The path with its detailed part led round snags and closed buildings, or as it was where no way round exists.</summary>
+    /// <summary>
+    /// The path with its detailed part led round snags and closed buildings. Where no way round all snags exists, round those that stop the next
+    /// largest member too; as it was where there is none either.
+    /// </summary>
     public PathResult Refine(NavmeshWalkability nav, PathResult path, NavAgent agent)
     {
         if (Snags.Length == 0 && Barred.Count == 0) return path;
@@ -88,17 +117,31 @@ sealed record Needs(float[] Radii, WaterCost Water, IReadOnlySet<string> Barred,
         if (exact < 2) return path;
 
         // Both when a way round both exists, else round the buildings, else round the snags.
-        return Round(nav, path, exact, agent, snags: true, buildings: true)
-            ?? (Snags.Length > 0 && Barred.Count > 0
-                ? Round(nav, path, exact, agent, snags: false, buildings: true) ?? Round(nav, path, exact, agent, snags: true, buildings: false)
-                : null)
-            ?? path;
+        int before = -1;
+        foreach (float size in Radii.Prepend(float.MaxValue))
+        {
+            Snag[] snags = [.. Snags.Where(s => s.Radius <= size)];
+            if (snags.Length == before) continue;
+
+            before = snags.Length;
+            if (Round(nav, path, exact, agent, snags, buildings: true) is { } both) return both;
+            if (snags.Length > 0 && Barred.Count > 0 && Round(nav, path, exact, agent, snags, buildings: false) is { } round) return round;
+        }
+
+        return Round(nav, path, exact, agent, [], buildings: true) ?? path;
+    }
+
+    /// <summary>Whether the detailed part of a path goes through a spot that stops a walker of this radius.</summary>
+    public bool Stopped(PathResult path, float radius)
+    {
+        int exact = Math.Min(path.Exact, path.Points.Count);
+        return Snags.Any(s => s.Radius <= radius && Passes(path.Points, exact, s.At, MathF.Max(radius, 6) + 4));
     }
 
     /// <summary>
     /// The path led round what is asked for: <paramref name="path"/> itself when nothing of it is in the way, null when there is no way round.
     /// </summary>
-    PathResult? Round(NavmeshWalkability nav, PathResult path, int exact, NavAgent agent, bool snags, bool buildings)
+    PathResult? Round(NavmeshWalkability nav, PathResult path, int exact, NavAgent agent, Snag[] snags, bool buildings)
     {
         var (from, to) = (path.Points[0], path.Points[exact - 1]);
         float body = MathF.Max(agent.Radius, 6);
@@ -114,11 +157,11 @@ sealed record Needs(float[] Radii, WaterCost Water, IReadOnlySet<string> Barred,
             if (buildings) AddBarred(nav, points, count, open, rules.Buildings);
             bool entered = rules.Buildings.Count > known;
 
-            bool snagged = snags && Snags.Any(s => Passes(points, count, s, body + 4));
+            bool snagged = snags.Any(s => Passes(points, count, s.At, body + 4));
             if (!entered && !snagged) return k == 0 ? path : Joined(path, points, exact);
 
             // The narrow place round a snag can be one long polygon, its crossings farther from the spot than a body.
-            if (snagged && rules.Snags.Count == 0) rules.Snags.AddRange(Snags);
+            if (snagged && rules.Snags.Count == 0) rules.Snags.AddRange(snags.Select(s => s.At));
             else if (snagged && rules.SnagReach >= WideReach) return null;
             else if (snagged) rules.SnagReach = MathF.Min(WideReach, rules.SnagReach * 3);
 
@@ -146,7 +189,7 @@ sealed record Needs(float[] Radii, WaterCost Water, IReadOnlySet<string> Barred,
         };
     }
 
-    static bool Passes(IReadOnlyList<Vector3> points, int count, Vector3 spot, float reach)
+    internal static bool Passes(IReadOnlyList<Vector3> points, int count, Vector3 spot, float reach)
     {
         for (int i = 1; i < count; i++)
             if (Trunk.SegmentDistance(new(spot.X, spot.Z), new(points[i - 1].X, points[i - 1].Z), new(points[i].X, points[i].Z), out float t) <= reach
@@ -171,11 +214,20 @@ sealed record Needs(float[] Radii, WaterCost Water, IReadOnlySet<string> Barred,
     }
 }
 
+/// <summary>A spot that stops walkers of this radius and larger though the map has a way there, and the zone's map it was found on.</summary>
+sealed record Snag(Vector3 At, float Radius, ZoneNavMesh? Mesh);
+
 /// <summary>The leader's search: a new route, or the next stretch of the one it is on.</summary>
 sealed class LeadPlan : Plan
 {
     /// <summary>The path to lead round the known snags instead of searching for a new one; null: search.</summary>
     public PathResult? Round { get; init; }
+
+    /// <summary>The route the group is on, when it is planned again though nothing blocks it; null: any new one is taken.</summary>
+    public PathResult? Current { get; init; }
+
+    /// <summary>With a stretch: the rough part of the way it is on; null: it has none, or it is a road.</summary>
+    public Vector3[]? Rough { get; init; }
 
     /// <summary>Whether this asks for a stretch of the way only: a point of it out of reach says nothing of the goal.</summary>
     public bool Stretch { get; init; }
@@ -189,10 +241,21 @@ sealed class LeadPlan : Plan
         if (Round is { } path)
         {
             // From where it stands, not where the old path began.
-            return Needs.Refine(Nav, path, NavAdapter.AgentFor(Needs.Radii[0], Needs.Water, 0));
+            var refined = Needs.Refine(Nav, path, NavAdapter.AgentFor(Needs.Radii[0], Needs.Water, 0));
+            if (!Needs.Stopped(refined, Needs.Radii[0])) return refined;
+
+            // No way round it to the same place: another route may do without that place.
+            return Needs.Route(Nav, r, roads: true) ?? refined;
         }
 
-        if (Needs.Route(Nav, r, roads: true) is { } route) return route;
+        // The rough way past the stretch asked for runs into a wall on the map by now: the whole way is asked for next, instead of walking up to it.
+        if (Rough is { } rough && Needs.Memory.Shut(Nav, rough, Needs.Radii[0], out _))
+        {
+            Leads = false;
+            return PathResult.NotFound;
+        }
+
+        if (Needs.Route(Nav, r, roads: true, Current, Stretch) is { } route) return route;
 
         // No way from here. When another member has one, this one is cut off and another leads; when none has, the game's own answer stands.
         Leads = false;
@@ -223,6 +286,9 @@ sealed class FollowPlan : Plan
     /// <summary>How many route points to pass over when joining: the last tries to get onto it here were stopped.</summary>
     public int Skip { get; init; }
 
+    /// <summary>Spots that stopped this member before, on ways it does not try again.</summary>
+    public Vector3[] Avoid { get; init; } = [];
+
     /// <summary>The way it is on, kept when it still can't get onto the shared route; null: it needs a new one then.</summary>
     public PathResult? Otherwise { get; init; }
 
@@ -240,14 +306,14 @@ sealed class FollowPlan : Plan
         {
             // One that already joins it nearby is not improved on by a leg far off.
             if (best is not null && distance > 600) break;
-            if (Join(query, agent, r, Math.Min(leg + Skip, Trunk.Points.Length - 1), on, distance) is not { } path) continue;
+            if (Join(query, agent, r, Math.Min(leg + Skip, Trunk.Points.Length - 1), on, distance) is not { } path || GivenUp(path, r)) continue;
 
             float length = Trunk.Length(path.Points);
             if (length < shortest) (best, shortest) = (path, length);
         }
 
         if (best is not null) return best;
-        if (FarJoin(query, agent, r) is { } far) return far;
+        if (FarJoin(query, agent, r) is { } far && !GivenUp(far, r)) return far;
         if (Otherwise is not null)
         {
             Own = true;
@@ -256,12 +322,19 @@ sealed class FollowPlan : Plan
 
         if (Needs.Route(Nav, r, roads: false) is { } route)
         {
-            Leads = MayLead;
-            Own = !MayLead;
+            Leads = MayLead && !GivenUp(route, r);
+            Own = !Leads;
             return route;
         }
 
         return ByItself(r);
+    }
+
+    /// <summary>Whether a way goes through a spot that stopped this member before. The walker may still stand a body's radius from one.</summary>
+    bool GivenUp(PathResult path, PathRequest r)
+    {
+        int exact = Math.Min(path.Exact, path.Points.Count);
+        return Avoid.Any(spot => Needs.Passes(path.Points, exact, spot, r.Radius * 0.8f));
     }
 
     /// <summary>

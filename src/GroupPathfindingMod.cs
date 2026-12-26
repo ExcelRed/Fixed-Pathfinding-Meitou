@@ -9,6 +9,7 @@ public sealed class GroupPathfindingMod : IMod
     {
         Parts.Log = context.Log;
         context.AddSettings(new Settings());
+        Parts.Saving.Try(() => context.AddSystem("dead ends", _ => new DeadEnds(), Meitou.Simulation.SystemAnchor.End));
         context.AddFrame(frame => Ghosts.Draw(context, frame));
 
         // Last: it says in the log which parts this version of the game has no place for.

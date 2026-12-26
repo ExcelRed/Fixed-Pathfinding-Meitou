@@ -31,6 +31,10 @@ public sealed class Settings
         + "group's largest member.")]
     public bool ShowGhosts { get => Ghosts.Show; set => Ghosts.Show = value; }
 
+    [Setting("Remember dead ends", Hint = "Keeps the dead ends your groups find in your save, by the size of character they stop, so later trips avoid "
+        + "them. One on the best route is looked at again first, in case the way is open now. Off: they are forgotten after each trip.")]
+    public bool SaveDeadEnds { get => Options.SavesDeadEnds; set => Options.SavesDeadEnds = value; }
+
     const string Pace = "Group speed";
 
     [Setting("Group speed waits for slow members", SubGroup = Pace, Header = true, Hint = "In Group speed, members ahead slow down so those behind can "

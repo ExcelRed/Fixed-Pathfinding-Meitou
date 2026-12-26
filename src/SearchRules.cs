@@ -19,6 +19,10 @@ sealed class SearchRules
     public float SnagReach { get; set; }
     public HashSet<string> Buildings { get; } = [];
 
+    /// <summary>The search keeps within <see cref="Reach"/> units of this place; 0: anywhere.</summary>
+    public Vector2 Middle { get; set; }
+    public float Reach { get; set; }
+
     /// <summary>Runs <paramref name="search"/> on this thread under these rules.</summary>
     public T Run<T>(Func<T> search)
     {
@@ -40,6 +44,8 @@ sealed class SearchRules
 
     bool Allows(NavQuery query, NavRef to, Vector3 left, Vector3 right)
     {
+        if (Reach > 0 && Vector2.DistanceSquared(new((left.X + right.X) / 2, (left.Z + right.Z) / 2), Middle) > Reach * Reach) return false;
+
         var mesh = query.World.Mesh(to.Zone);
         if (Buildings.Count > 0 && mesh.BuildingOf is { } of && of[to.Polygon] is var b and >= 0 && Buildings.Contains(mesh.BuildingIds![b]))
             return false;

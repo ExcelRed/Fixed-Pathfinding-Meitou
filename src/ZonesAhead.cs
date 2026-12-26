@@ -27,12 +27,13 @@ static class ZonesAhead
     static volatile ZoneCoordinate[] s_wanted = [];
 
     /// <summary>Works out the zones for the fronts' ways; the host reads them on its own thread.</summary>
-    public static void Look(World world, IEnumerable<(Vector3 At, Vector3[] Path, int Cursor, float Reach)> fronts)
+    public static void Look(World world, IEnumerable<(Vector3 At, Vector3[] Path, int Cursor, float Reach)> fronts, IEnumerable<ZoneCoordinate> others)
     {
         if (world.Tick % LookTicks != 0) return;
 
         var zones = new HashSet<ZoneCoordinate>();
         foreach (var (at, path, cursor, reach) in fronts) Along(at, path, cursor, MathF.Max(Least, reach) + Past, zones);
+        zones.UnionWith(others);
         s_wanted = [.. zones];
     }
 

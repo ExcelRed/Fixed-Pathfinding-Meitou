@@ -26,6 +26,13 @@ sealed class Part(string name, Func<Type[]> code, Func<Type[]> patches)
         }
     }
 
+    /// <summary>Does something the part needs; it is off when that fails.</summary>
+    public void Try(Action action)
+    {
+        try { action(); }
+        catch (Exception e) { Fail(e); }
+    }
+
     public void Fail(Exception e)
     {
         if (!Works) return;
@@ -34,6 +41,21 @@ sealed class Part(string name, Func<Type[]> code, Func<Type[]> patches)
         while (e is HarmonyException or TargetInvocationException && e.InnerException is { } inner) e = inner;
         Parts.Log($"\"{name}\" is turned off, because it does not work with this version of MeitouClient: {e.GetType().Name}: {e.Message}");
     }
+
+    /// <summary>An error in the middle of play. A single one costs one step or one path, for which the game's own applies; the part goes off when they go on.</summary>
+    public void Stumble(Exception e)
+    {
+        const int most = 20;
+        if (e is MissingMemberException or TypeLoadException || Interlocked.Increment(ref _stumbles) >= most)
+        {
+            Fail(e);
+            return;
+        }
+
+        if (_stumbles <= 3) Parts.Log($"\"{name}\" had an error and goes on: {e.GetType().Name}: {e.Message} {e.StackTrace?.Split('\n')[0].Trim()}");
+    }
+
+    int _stumbles;
 
     /// <summary>Compiles all of a type's code now, so a member the game no longer has shows here and not in the middle of play.</summary>
     static void Check(Type type)
@@ -54,16 +76,20 @@ static class Parts
 
     /// <summary>The shared routes and the route check, which most of the rest builds on.</summary>
     public static readonly Part Routes = new("Keep groups on one route",
-        () => [typeof(GroupRoutes), typeof(Plan), typeof(Needs), typeof(LeadPlan), typeof(FollowPlan), typeof(Trunk), typeof(Ghost)],
+        () => [typeof(GroupRoutes), typeof(Plan), typeof(Needs), typeof(LeadPlan), typeof(FollowPlan), typeof(Trunk), typeof(Ghost), typeof(Snag),
+            typeof(WayMemory), typeof(DeadEnds)],
         () => [typeof(GroupRoutes.OrderPatch), typeof(GroupRoutes.PathForPatch), typeof(GroupRoutes.SubmitPatch), typeof(GroupRoutes.AnswersPatch),
             typeof(GroupRoutes.SchedulePatch)]);
 
     public static readonly Part Roads = new("Checking far ahead along roads", () => [], () => [typeof(ZonesAhead.RoadPatch)]);
     public static readonly Part Pace = new("Group speed and Run", () => [typeof(GroupPace)], () => [typeof(GroupPace.GatherPatch), typeof(GroupPace.OfPatch)]);
 
+    public static readonly Part Saving = new("Keeping dead ends in the save", () => [], () => []);
+    public static readonly Part Loyalty = new("Keeping to the current route", () => [typeof(Loyalty)], () => []);
+
     static readonly Part[] s_all =
     [
-        Routes, Roads, Pace,
+        Routes, Roads, Pace, Loyalty, Saving,
         new("Going round tight spots", () => [typeof(SearchRules)], () => [typeof(SearchRules.PortalPatch)]),
         new("Remembering dead ends", () => [typeof(WayMemory)], () => [typeof(WayMemory.TowardPatch), typeof(WayMemory.GridPatch)]),
         new("Loading zones for the ghosts", () => [typeof(ZonesAhead)], () => [typeof(ZonesAhead.RouteZonesPatch)]),

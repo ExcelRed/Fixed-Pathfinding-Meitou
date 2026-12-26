@@ -56,7 +56,7 @@ static class GroupPace
             catch (Exception e)
             {
                 caps.Clear();
-                Parts.Pace.Fail(e);
+                Parts.Pace.Stumble(e);
             }
         }
     }

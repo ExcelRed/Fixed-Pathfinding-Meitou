@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.9.1
+
+Everything since 0.8.1.
+
+### Added
+
+- **Remember dead ends:** Dead ends your groups find are kept in your save, with the size of character they stop. If the best route would go through one, the mod first checks whether it's still blocked, and forgets it if it isn't. Closed doors are never saved. On by default.
+
+### Changed
+
+- **Groups keep to their route:** A group that isn't blocked only changes to another route if it saves at least 5% of the distance left and at least 20 m.
+- **New defaults:** The route is checked 400 m ahead (was 100) by 8 ghosts (was 1), and a scout runs down each new route (was off). In Group speed, members start slowing down at 10 m (was 20), stop at 5 m (was 10), and reach the maximum slowdown at 50 m (was 100).
+- A single error no longer turns off a feature for the rest of the session. It only turns off if the errors keep coming.
+- The mod's description in the mod list no longer says it is only for MeitouClient 0.47.1. It works on 0.46.0 and later, as before.
+
+### Fixed
+
+- Groups could walk round a wall and then turn back into the dead end they had just left, sometimes over and over. Routes are now checked against the walls on every part of the map that is loaded.
+- Someone who couldn't get onto the group's route could switch between two routes for a long time. They no longer go back to a route they gave up on unless something has changed, and they wait longer between tries, up to 20 seconds.
+- When the largest member couldn't get past a spot and there was no way round it, the group kept to that route. It now looks for a completely different one.
+- The README said the mod does nothing on servers. "Run at full speed" and "Same acceleration for everyone" do apply there.
+
 ## 0.8.1
 
 Everything since 0.4.0.

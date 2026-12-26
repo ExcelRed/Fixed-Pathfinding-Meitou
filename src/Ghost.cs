@@ -61,6 +61,17 @@ sealed class Ghost(Vector3 at, int cursor)
         return spot;
     }
 
+    /// <summary>Whether a body of this radius is stopped at a spot too, where a larger one was.</summary>
+    public bool StopsAt(NavmeshWalkability nav, Vector3[] path, int end, float radius, Vector3 spot)
+    {
+        const float near = 40;
+        var from = At;
+        for (int k = 0; k < 40 && Cursor < end && Vector3.Distance(from, At) < near; k++)
+            if (Step(nav, path, end, radius, StepLength) is { } stopped) return Vector3.Distance(stopped, spot) < near;
+
+        return false;
+    }
+
     /// <summary>Starts at the beginning of its path again, from the front member's place.</summary>
     public void Restart(Vector3 at) => (At, Cursor, _stuck, _turned) = (at, 0, 0, -1);
 

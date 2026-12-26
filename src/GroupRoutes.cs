@@ -39,7 +39,7 @@ static class GroupRoutes
     const float ExtendSeconds = 1;
 
 
-    const int MaxSnags = 8;
+    const int MaxSnags = 16;
     static int s_nextId;
 
     /// <summary>Seconds between looks at whether the water costs still hold, and how much they may change.</summary>
@@ -47,7 +47,12 @@ static class GroupRoutes
 
     /// <summary>Seconds between two reroutes of the whole group for a blocked member.</summary>
     const float RerouteSeconds = 10;
-    const float RejoinSeconds = 5;
+
+    /// <summary>Seconds before a member on a way of its own looks for the way back again: twice as long after each failure, up to the most.</summary>
+    const float RejoinSeconds = 5, MostRejoinSeconds = 20;
+
+    /// <summary>Back on the shared route for less than this many seconds counts as another failure.</summary>
+    const float BackForGood = 60;
 
     public static bool Enabled => Options.OneRoute && Parts.Routes.Works;
     static bool ChecksAhead => Options.ChecksAhead;
@@ -86,6 +91,36 @@ static class GroupRoutes
         /// <summary>On a way of its own for now, though still of the group: it goes back onto the shared route as soon as it can.</summary>
         public bool Astray;
         public long RejoinTick;
+
+        /// <summary>Spots that stopped it, with what was there then: it takes no way through one until something there changes.</summary>
+        public readonly List<(Vector3 At, Surroundings Then)> Stops = [];
+
+        /// <summary>Tries to get back onto the shared route that failed in a row, where it was at the last and what was there, and when it got back last.</summary>
+        public int Failed;
+        public (Vector3 At, Surroundings Then, int Route) FailedAt;
+
+        /// <summary>Whether the route led through a spot that stopped it when the last try failed.</summary>
+        public bool Kept;
+        public long LookTick, BackTick = long.MinValue / 2;
+    }
+
+    /// <summary>What a way may depend on at a place: the zone's map and the closed doors near.</summary>
+    internal readonly record struct Surroundings(ZoneNavMesh? Mesh, int Doors)
+    {
+        public static Surroundings Of(NavmeshWalkability nav, Vector3 at)
+        {
+            const float near = 150;
+            var world = nav.World;
+            if (!world.TryFindPolygon(at, 100, out var face, out _)) return default;
+
+            var mesh = world.Mesh(face.Zone);
+            int doors = 0;
+            if (mesh.DoorOf is { } of && mesh.DoorIds is { } ids)
+                for (int d = 0; d < ids.Length; d++)
+                    if (nav.Doors.IsClosed(ids[d]) && Enumerable.Range(0, of.Length).Any(p => of[p] == d && mesh.DistanceXz(p, at.X, at.Z) < near))
+                        doors = HashCode.Combine(doors, d + 1);
+            return new(mesh, doors);
+        }
     }
 
     internal sealed class Group(Vector3 goal)
@@ -96,8 +131,11 @@ static class GroupRoutes
         /// <summary>Every group of the same move order.</summary>
         public required List<Group> Squad;
 
-        public readonly List<Vector3> Snags = [];
-        public readonly WayMemory Memory = new();
+        public readonly List<Snag> Snags = [];
+        public required WayMemory Memory;
+
+        /// <summary>Counts the routes: a new stretch of the same way is no new one.</summary>
+        public int Route;
         public Trunk? Trunk;
 
         /// <summary>Whether the log says who is in it.</summary>
@@ -168,7 +206,7 @@ static class GroupRoutes
             catch (Exception e)
             {
                 // The game's own search answers.
-                Parts.Routes.Fail(e);
+                Parts.Routes.Stumble(e);
                 return true;
             }
         }
@@ -187,7 +225,7 @@ static class GroupRoutes
             }
             catch (Exception e)
             {
-                Parts.Routes.Fail(e);
+                Parts.Routes.Stumble(e);
                 return true;
             }
         }
@@ -204,7 +242,7 @@ static class GroupRoutes
             }
             catch (Exception e)
             {
-                Parts.Routes.Fail(e);
+                Parts.Routes.Stumble(e);
             }
         }
     }
@@ -220,7 +258,7 @@ static class GroupRoutes
             }
             catch (Exception e)
             {
-                Parts.Routes.Fail(e);
+                Parts.Routes.Stumble(e);
             }
         }
     }
@@ -229,7 +267,7 @@ static class GroupRoutes
     {
         if (!Enabled || !s_worlds.TryGetValue(world, out var groups))
         {
-            ZonesAhead.Look(world, []);
+            ZonesAhead.Look(world, [], []);
             if (Ghosts.Show) Ghosts.Publish(world.Tick, []);
             return;
         }
@@ -239,10 +277,11 @@ static class GroupRoutes
             if (group.Trunk is null) Start(movement, world, group);
             if (ChecksAhead) LookAhead(movement, world, group);
             WatchWater(movement, world, group);
+            WatchDeadEnds(movement, world, group);
             Rejoin(movement, world, group);
         }
 
-        ZonesAhead.Look(world, ChecksAhead ? Fronts(world, groups) : []);
+        ZonesAhead.Look(world, ChecksAhead ? Fronts(world, groups) : [], groups.SelectMany(g => g.Memory.Waited));
         if (Ghosts.Show) Ghosts.Publish(world.Tick, GhostsOf(world, groups));
     }
 
@@ -309,7 +348,7 @@ static class GroupRoutes
 
         if (group is null)
         {
-            made.Add(group = new Group(goal) { Squad = made });
+            made.Add(group = new Group(goal) { Squad = made, Memory = new(DeadEnds.Of(world)) });
             s_worlds.GetOrCreateValue(world).Add(group);
         }
 
@@ -384,7 +423,9 @@ static class GroupRoutes
         {
             // The way is there on the map and yet stops this member: mark the spot, and try to lead everybody round it.
             var spot = StoppedAt(next, cold);
-            if (AddSnag(group, spot) && walking)
+            bool bumped = walking && Bumped(world, nav, slot, next, cold, spot);
+            if (!bumped && !me.Stops.Exists(s => Vector3.Distance(s.At, spot) < 8)) me.Stops.Add((spot, Surroundings.Of(nav, spot)));
+            if (!bumped && AddSnag(nav, group, spot, CombatSteering.Radius(cold)) && walking)
             {
                 Lead(movement, world, nav, group, me, slot, ref next, cold, round: Rest(next, cold));
                 return true;
@@ -423,7 +464,7 @@ static class GroupRoutes
         var plan = new FollowPlan
         {
             Nav = nav, Needs = NeedsOf(world, group), Before = cold.Path, Trunk = group.Trunk, Skip = Math.Max(0, tries - 1),
-            MayLead = world.Tick >= group.RerouteTick && (!me.Astray || tries > 0),
+            MayLead = world.Tick >= group.RerouteTick && (!me.Astray || tries > 0), Avoid = StopsOf(nav, me),
         };
         cold.SplicePath = null;
         cold.MoveRoute = null;
@@ -439,9 +480,19 @@ static class GroupRoutes
 
         foreach (var m in group.Members)
         {
-            if (!m.Astray || m == group.Leader || world.Tick < m.RejoinTick || !OnTrip(world, m, out int s)) continue;
+            if (!m.Astray || m == group.Leader || world.Tick < Math.Min(m.RejoinTick, m.LookTick) || !OnTrip(world, m, out int s)) continue;
 
             ref var n = ref world.Characters.Next[s];
+            m.LookTick = world.Tick + (long)(RejoinSeconds / world.TickSeconds);
+            // Before its time only when something is different: the route, the map or doors where it failed, or what kept it off is not ahead any more.
+            if (world.Tick < m.RejoinTick)
+            {
+                if (m.FailedAt.Route == group.Route && m.FailedAt.Then == Surroundings.Of(nav, m.FailedAt.At)
+                    && !(m.Kept && !StopAhead(trunk, m, n.Position))) continue;
+
+                m.Failed = 0;
+            }
+
             if ((n.Flags & (ushort)(MoveFlags.NeedPath | MoveFlags.Pending)) != 0 || (n.Flags & (ushort)MoveFlags.HasPath) == 0
                 || n.Task != (byte)CharacterTask.GoTo) continue;
 
@@ -449,9 +500,59 @@ static class GroupRoutes
             m.RejoinTick = world.Tick + (long)(RejoinSeconds / world.TickSeconds);
             m.Asked = trunk.Version;
             cold.SplicePath = null;
-            var plan = new FollowPlan { Nav = nav, Needs = NeedsOf(world, group), Before = cold.Path, Trunk = trunk, Otherwise = Rest(n, cold) };
+            var plan = new FollowPlan { Nav = nav, Needs = NeedsOf(world, group), Before = cold.Path, Trunk = trunk, Otherwise = Rest(n, cold), Avoid = StopsOf(nav, m) };
             Submit(movement, world, m, s, ref n, cold, Goal(world, n, cold), plan, null, 0, 0);
         }
+    }
+
+    /// <summary>The spots that stopped a member and are still as they were then.</summary>
+    static Vector3[] StopsOf(NavmeshWalkability nav, Member m)
+    {
+        m.Stops.RemoveAll(s => Surroundings.Of(nav, s.At) is { Mesh: not null } now && now != s.Then);
+        return [.. m.Stops.Select(s => s.At)];
+    }
+
+    /// <summary>A member could not get onto the shared route, or not for long: it waits longer before the next try.</summary>
+    static void NotBack(World world, Group group, Member m, Vector3 at, bool again)
+    {
+        m.Failed = again ? m.Failed + 1 : 0;
+        float wait = MathF.Min(MostRejoinSeconds, RejoinSeconds * MathF.Pow(2, Math.Min(m.Failed, 10)));
+        m.RejoinTick = world.Tick + (long)(wait / world.TickSeconds);
+        var place = m.Stops.Count > 0 ? m.Stops[^1].At : at;
+        m.FailedAt = (place, NavmeshWalkability.Of(world.Walkability) is { } nav ? Surroundings.Of(nav, place) : default, group.Route);
+        m.Kept = group.Trunk is { } trunk && StopAhead(trunk, m, at);
+    }
+
+    /// <summary>Whether the shared route, from where it is nearest to a member on, goes through a spot that stopped that member.</summary>
+    static bool StopAhead(Trunk trunk, Member m, Vector3 from)
+    {
+        if (m.Stops.Count == 0 || trunk.NearestLegs(from, 1) is not [var (leg, on, _), ..]) return false;
+
+        Vector3[] ahead = [on, .. trunk.Points.AsSpan(leg)];
+        return m.Stops.Exists(s => Needs.Passes(ahead, ahead.Length, s.At, 10));
+    }
+
+    /// <summary>
+    /// Whether a walker was stopped at a spot only because another character is in the way: one stands right by it, and the walker's body fits through
+    /// otherwise. That one moves on, so the spot is not remembered.
+    /// </summary>
+    internal static bool Bumped(World world, NavmeshWalkability nav, int slot, in CharacterHot n, CharacterCold cold, Vector3 spot)
+    {
+        const float close = 10;
+        if (n.PathCursor >= cold.Path.Length) return false;
+
+        float radius = CombatSteering.Radius(cold);
+        bool near = false;
+        for (int s = 0; s < world.Characters.HighWater && !near; s++)
+        {
+            if (s == slot || !world.Characters.IsAlive(world.Characters.IdOf(s)) || world.Characters.Cold(s) is not { } other) continue;
+
+            var at = world.Characters.Next[s].Position;
+            near = MathF.Abs(at.Y - n.Position.Y) < 40
+                && Vector2.Distance(new(at.X, at.Z), new(spot.X, spot.Z)) < CombatSteering.Radius(other) + radius + close;
+        }
+
+        return near && !new Ghost(n.Position, n.PathCursor).StopsAt(nav, cold.Path, Math.Min(cold.PathExact, cold.Path.Length), radius, spot);
     }
 
     /// <summary>The first search of a group, from the member nearest the goal among those waiting for a path.</summary>
@@ -531,7 +632,17 @@ static class GroupRoutes
         foreach (var m in group.Members)
             if (m != me && Active(world, m, out int s)) others.Add(world.Characters.Next[s].Position);
 
-        var plan = new LeadPlan { Nav = nav, Needs = needs, Before = cold.Path, Round = round, Others = [.. others], Stretch = splice is not null };
+        // The whole way is planned again though nothing stops the walker: it only turns for a real gain.
+        bool onItsWay = round is null && splice is null && road is null && group.Trunk is not null && cold.PathGoal == next.Goal
+            && (next.Flags & (ushort)MoveFlags.HasPath) != 0 && Math.Max(cold.BlockedRepaths, cold.ProvisionalBlocked) == 0
+            && next.PathCursor < cold.Path.Length;
+        var plan = new LeadPlan
+        {
+            Nav = nav, Needs = needs, Before = cold.Path, Round = round, Others = [.. others], Stretch = splice is not null,
+            Current = onItsWay ? Rest(next, cold) : null,
+            Rough = splice is not null && cold.PathExact < cold.Path.Length && !MovementSystem.HasRoadRoute(next, cold)
+                ? cold.Path[Math.Max(0, Math.Max(next.PathCursor, cold.PathExact) - 1)..] : null,
+        };
         Submit(movement, world, me, slot, ref next, cold, to, plan, road, roadIndex, cold.EffectiveRoadPreference);
         if (splice is null) cold.SplicePath = null;
         else cold.SpliceRequest = cold.LastSplice = cold.PathRequest;
@@ -595,8 +706,8 @@ static class GroupRoutes
                 bool taken = mine && !ReferenceEquals(cold.Path, plan.Before) && (world.Characters.Next[s].Flags & (ushort)MoveFlags.HasPath) != 0;
                 if (plan.Alone)
                 {
+                    NotBack(world, group, m, world.Characters.Next[s].Position, again: m.Astray || Lately(m));
                     m.Alone = m.Astray = true;
-                    m.RejoinTick = world.Tick + (long)(RejoinSeconds / world.TickSeconds);
                     Log($"{cold.Name} has no way along the group's route and goes as near as they can");
                 }
                 else if (taken && plan.Leads)
@@ -608,9 +719,14 @@ static class GroupRoutes
                     m.Version = m.Asked;
                     bool own = plan is FollowPlan { Own: true };
                     if (own != m.Astray) Log(own ? $"{cold.Name} can't get onto the group's route yet and takes another way" : $"{cold.Name} is back on the group's route");
+                    if (own) NotBack(world, group, m, world.Characters.Next[s].Position, again: m.Astray || Lately(m));
+                    else
+                    {
+                        if (m.Astray) m.BackTick = world.Tick;
+                        m.Alone = false;
+                    }
+
                     m.Astray = own;
-                    if (own) m.RejoinTick = world.Tick + (long)(RejoinSeconds / world.TickSeconds);
-                    else m.Alone = false;
                 }
             }
 
@@ -622,7 +738,7 @@ static class GroupRoutes
 
                 any = true;
                 ref var n = ref world.Characters.Next[s];
-                if (!Enabled || group.Trunk is null || m.Version == group.Version || m == group.Leader
+                if (!Enabled || group.Trunk is null || m.Version == group.Version || m == group.Leader || m.Astray && m.FailedAt.Route == group.Route
                     || (n.Flags & (ushort)(MoveFlags.NeedPath | MoveFlags.Pending)) != 0 || n.Task != (byte)CharacterTask.GoTo)
                     continue;
 
@@ -632,6 +748,8 @@ static class GroupRoutes
 
             if (!any) groups.RemoveAt(g);
         }
+
+        bool Lately(Member m) => world.Tick - m.BackTick < BackForGood / world.TickSeconds;
     }
 
     static void Publish(World world, Group group, Member leader, int slot, CharacterCold cold, bool fresh)
@@ -640,6 +758,7 @@ static class GroupRoutes
         int exact = cold.PathExact == int.MaxValue ? int.MaxValue : cold.PathExact + 1;
         bool goesOn = group.Extends && !fresh && group.Trunk is { } was && Keeps(head.AsSpan(0, Math.Min(exact, head.Length)), was.Points, SameWay);
         group.ScoutDue |= !goesOn;
+        if (!goesOn) group.Route++;
         group.Version++;
         group.Trunk = Trunk.After(fresh ? null : group.Trunk, head, exact, group.Version);
         group.Leader = leader;
@@ -823,12 +942,25 @@ static class GroupRoutes
         return length < 1 ? n.Position : n.Position + to / length * MathF.Min(length, CombatSteering.Radius(cold));
     }
 
-    static bool AddSnag(Group group, Vector3 spot)
+    static bool AddSnag(NavmeshWalkability nav, Group group, Vector3 spot, float radius)
     {
-        if (group.Snags.Count >= MaxSnags || group.Snags.Exists(s => Vector3.Distance(s, spot) < 8)) return false;
+        int known = group.Snags.FindIndex(s => Vector3.Distance(s.At, spot) < 8);
+        if (known >= 0)
+        {
+            if (radius < group.Snags[known].Radius) group.Snags[known] = group.Snags[known] with { Radius = radius };
+            return false;
+        }
 
-        group.Snags.Add(spot);
+        if (group.Snags.Count >= MaxSnags) return false;
+
+        group.Snags.Add(new(spot, radius, MeshAt(nav, spot)));
         return true;
+    }
+
+    static ZoneNavMesh? MeshAt(NavmeshWalkability nav, Vector3 at)
+    {
+        var world = nav.World;
+        return world.TryFindPolygon(at, 100, out var face, out _) ? world.Mesh(face.Zone) : null;
     }
 
     /// <summary>
@@ -840,6 +972,9 @@ static class GroupRoutes
     {
         if (group.Trunk is null || LeadPending(world, group) || Front(world, group) is not { } front) return;
         if (NavmeshWalkability.Of(world.Walkability) is not { } nav) return;
+
+        // Where the map was built anew since, the spot may be free.
+        group.Snags.RemoveAll(s => MeshAt(nav, s.At) is { } now && !ReferenceEquals(now, s.Mesh));
 
         int slot = front.Id.Slot;
         ref var n = ref world.Characters.Next[slot];
@@ -932,7 +1067,14 @@ static class GroupRoutes
         // One step; true: it found a new spot that stops the largest member, and a way round is being looked for.
         bool Stopped(Ghost ghost, float step)
         {
-            if (ghost.Step(nav, path, end, radius, step) is not { } spot || !AddSnag(group, spot)) return false;
+            var (at, cursor) = (ghost.At, ghost.Cursor);
+            if (ghost.Step(nav, path, end, radius, step) is not { } spot) return false;
+
+            float least = radius;
+            foreach (var m in group.Members)
+                if (Active(world, m, out int s) && CombatSteering.Radius(world.Characters.Cold(s)!) is var size && size < least
+                    && new Ghost(at, cursor).StopsAt(nav, path, end, size, spot)) least = size;
+            if (!AddSnag(nav, group, spot, least)) return false;
 
             ref var hot = ref world.Characters.Next[slot];
             Log($"the way ahead of {cold.Name} would stop the largest member at {spot.X:0}, {spot.Z:0}: looking for a way round");
@@ -996,15 +1138,31 @@ static class GroupRoutes
             return;
         }
 
+        PlanAgain(movement, world, nav, group, front);
+
+        static bool Changed(float a, float b) => MathF.Abs(a - b) > WaterChange * b;
+    }
+
+    /// <summary>Has the front plan the whole way again; it is on a good one, so another has to be worth it.</summary>
+    static bool PlanAgain(MovementSystem movement, World world, NavmeshWalkability nav, Group group, Member front)
+    {
         int slot = front.Id.Slot;
         ref var n = ref world.Characters.Next[slot];
-        if ((n.Flags & (ushort)(MoveFlags.NeedPath | MoveFlags.Pending)) != 0) return;
+        if ((n.Flags & (ushort)(MoveFlags.NeedPath | MoveFlags.Pending)) != 0) return false;
 
         var cold = world.Characters.Cold(slot)!;
         cold.SplicePath = null;
         Lead(movement, world, nav, group, front, slot, ref n, cold);
+        return true;
+    }
 
-        static bool Changed(float a, float b) => MathF.Abs(a - b) > WaterChange * b;
+    /// <summary>Plans the way again once the map is loaded where saved dead ends were taken for shut unseen: one that is open now may be a shorter way.</summary>
+    static void WatchDeadEnds(MovementSystem movement, World world, Group group)
+    {
+        if (group.Trunk is null || LeadPending(world, group) || Front(world, group) is not { } front) return;
+        if (NavmeshWalkability.Of(world.Walkability) is not { } nav) return;
+        if ((world.Characters.Next[front.Id.Slot].Flags & (ushort)(MoveFlags.NeedPath | MoveFlags.Pending)) != 0) return;
+        if (group.Memory.Arrived(nav.World)) PlanAgain(movement, world, nav, group, front);
     }
 
     static bool TouchesWater(NavmeshWalkability nav, Trunk trunk)

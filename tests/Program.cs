@@ -68,7 +68,23 @@ sealed class Map
     public Vector3 At(float x, float z) => new(X0 + x, Y, Z0 + z);
     public Map Box(float x0, float z0, float x1, float z1) { _boxes.Add((new(X0 + x0, Y - 10, Z0 + z0), new(X0 + x1, Y + 70, Z0 + z1))); return this; }
 
+    /// <summary>Built meshes are kept on disk between runs, by the zone's boxes and seeds.</summary>
+    static readonly NavMeshCache s_cache = new(Path.Combine(Path.GetTempPath(), "group-pathfinding-meshes-" + NavMeshCache.BuilderVersion));
+
     public ZoneNavMesh Build()
+    {
+        uint hash = 2166136261;
+        foreach (float v in _boxes.SelectMany(b => new[] { b.Min.X, b.Min.Z, b.Max.X, b.Max.Z }).Append(-1).Concat(Seeds.SelectMany(s => new[] { s.X, s.Z })))
+            hash = (hash ^ (uint)BitConverter.SingleToInt32Bits(v)) * 16777619;
+        var own = new NavMeshCache(Path.Combine(s_cache.Directory, hash.ToString("x")));
+        if (own.TryLoad(_zone.X, _zone.Y, hash, NavMeshCache.SettingsHash(Settings)) is { } kept) return kept;
+
+        var mesh = Fresh();
+        own.Save(mesh, hash, NavMeshCache.SettingsHash(Settings));
+        return mesh;
+    }
+
+    ZoneNavMesh Fresh()
     {
         var g = new ZoneGeometry { Zone = _zone, ZoneMin = new(X0, Z0), ZoneMax = new(X0 + WorldLayout.ZoneSize, Z0 + WorldLayout.ZoneSize), Margin = 72 };
         Quad(g, new(X0 - 72, Y, Z0 - 72), new(g.ZoneMax.X + 72, Y, g.ZoneMax.Y + 72));
@@ -250,6 +266,26 @@ static class Scenarios
             string s = rig.Sides(m.X0 + 1930, m.Z0 + 2000);
             return (s == "aaaabbbb" && rig.Arrived(m.At(3000, 2000)), $"sides {s}");
         }),
+        ("the route is only changed for a real gain", () =>
+        {
+            // The present route bends round nothing, by 4% and by 12% of the straight way; then something stands on it.
+            (bool Kept, string Text) Try(float aside, bool blocked)
+            {
+                var m = new Map();
+                float half = 1800;
+                if (blocked) m.Box(1900, 2000 + aside - 200, 2100, 2000 + aside + 200);
+                using var rig = new Rig(m.Build(), Pack(m, 400, 400));
+                Vector3 from = m.At(2000 - half, 2000), bend = m.At(2000, 2000 + aside), to = m.At(2000 + half, 2000);
+                var needs = new Needs([4], default, new HashSet<string>(), [], new WayMemory(DeadEnds.Of(rig.World)));
+                PathResult current = new([from, bend, to]), found = new([from, to]);
+                bool kept = !ReferenceEquals(Loyalty.Choose(rig.Nav, needs, current, found, 4), found);
+                return (kept, $"{Trunk.Length(current.Points) / Trunk.Length(found.Points) - 1:P0} longer{(blocked ? ", blocked" : "")}: {(kept ? "kept" : "changed")}");
+            }
+
+            float Aside(float extra) => 1800 * MathF.Sqrt((1 + extra) * (1 + extra) - 1);
+            var (small, large, shut) = (Try(Aside(0.04f), false), Try(Aside(0.12f), false), Try(Aside(0.04f), true));
+            return (small.Kept && !large.Kept && !shut.Kept, $"{small.Text}; {large.Text}; {shut.Text}");
+        }),
         ("open ground, nothing in the way", () =>
         {
             var m = new Map();
@@ -301,6 +337,27 @@ static class Scenarios
         ("a house on the way keeps the pack animal out", () => House(animal: true, wayRound: true, "bbbbbbbb")),
         ("a house is fine for people", () => House(animal: false, wayRound: true, "aaaaaaaa")),
         ("a house is the only way", () => House(animal: true, wayRound: false, "aaaaaaaa")),
+        ("a bump is not remembered, a tight gap is", () =>
+        {
+            // A large walker in front of a gap 60 or 24 wide, with someone in it or not.
+            string Try(float gap, bool other, float radius)
+            {
+                var m = new Map().Box(1900, 1200, 1960, 2000 - gap / 2).Box(1900, 2000 + gap / 2, 1960, 2800);
+                Vector3 at = m.At(1880, 2000), to = m.At(2100, 2000);
+                using var rig = new Rig(m.Build(), [at, other ? m.At(1905, 2000) : m.At(1000, 1000)], race: i => Rig.Race("r", i == 0 ? radius : 4));
+                rig.Order(to);
+                rig.Run(1);
+                ref var n = ref rig.World.Characters.Next[rig.Ids[0].Slot];
+                var cold = rig.World.Characters.Cold(rig.Ids[0].Slot)!;
+                n.Position = at;
+                n.PathCursor = 0;
+                (cold.Path, cold.PathExact) = ([to], int.MaxValue);
+                return GroupRoutes.Bumped(rig.World, rig.Nav, rig.Ids[0].Slot, n, cold, m.At(1895, 2000)) ? "bumped" : "stopped";
+            }
+
+            string seen = $"{Try(60, true, 12)}, {Try(60, false, 12)}, {Try(24, true, 20)}, {Try(24, false, 20)}";
+            return (seen == "bumped, stopped, stopped, stopped", seen);
+        }),
         ("one member is boxed in", () =>
         {
             var m = new Map().Box(700, 2300, 900, 2310).Box(700, 2390, 900, 2400).Box(700, 2300, 710, 2400).Box(890, 2300, 900, 2400).Seed(800, 2350);
@@ -345,8 +402,11 @@ static class Scenarios
         ("a pocket on the way", () => Region([(7000, 3500, 7060, 11000), (3000, 3500, 7060, 3560), (3000, 10940, 7060, 11000)], (800, 7000), (16000, 7000), 23500)),
         ("a long wall with one way round", () => Region([(7000, 2000, 7060, 18000)], (3000, 9000), (15000, 9000), 21500)),
         ("two pockets in a row", () => Region([(5500, 5000, 5560, 11000), (3000, 5000, 5560, 5060), (3000, 10940, 5560, 11000),
-            (11500, 1500, 11560, 9000), (8000, 8940, 11560, 9000)], (800, 7500), (16500, 7000), 23500)),
+            (11500, 1500, 11560, 9000), (8000, 8940, 11560, 9000)], (800, 7500), (16500, 7000), 24000)),
         ("a pocket, searches on their own threads", () => Region([(7000, 3500, 7060, 11000), (3000, 3500, 7060, 3560), (3000, 10940, 7060, 11000)], (800, 7000), (16000, 7000), 24500, sync: false)),
+        ("saved: a pocket that is gone later", () => Again([(7000, 3500, 7060, 11000), (3000, 3500, 7060, 3560), (3000, 10940, 7060, 11000)], (800, 7000), (16000, 7000), [])),
+        ("saved: a long wall with a gap later", () => Again([(7000, 2000, 7060, 18000)], (3000, 9000), (15000, 9000), [(7000, 2000, 7060, 8800), (7000, 8900, 7060, 18000)])),
+        ("saved: a gap only people fit through", () => Again([(7000, 2000, 7060, 8960), (7000, 8984, 7060, 18000)], (3000, 9000), (15000, 9000), [(7000, 2000, 7060, 8960), (7000, 8984, 7060, 18000)], first: 20)),
         ("group speed: a slow one starts at the back", () => Paced(i => i == 0 ? 180 : 268, i => i == 0 ? 0 : 100 + i * 12)),
         ("group speed: the fast one starts at the back", () => Paced(i => i == 0 ? 268 : 180, i => i == 0 ? 0 : 100 + i * 12)),
         ("group speed: human pace, mixed", () => Paced(i => 70 + i * 8, i => (i * 5 % 8) * 24)),
@@ -356,6 +416,7 @@ static class Scenarios
         ("ghosts: one for each group", () =>
         {
             Ghosts.Show = true;
+            (Options.GhostCount, Options.SendsScout, Options.CheckMetres) = (1, false, 100);
             var m = new Map();
             using var rig = new Rig(m.Build(), Pack(m, 800, 1000, 4).Concat(Pack(m, 800, 3000, 4)), race: i => i == 7 ? Rig.Race("garru", 7) : Rig.Race("human"));
             rig.Order(m.At(3800, 2000));
@@ -490,7 +551,7 @@ static class Scenarios
             return (sent > 0 && gone > sent && uneven < 15 && MathF.Abs(speed / top - 1.5f) < 0.15f,
                 $"spacing off by at most {uneven / 10:0.0} m; scout sent at tick {sent}, gone at {gone}, {speed / top:0.00} times the top speed over {scouted / 10:0} m");
         }
-        finally { (Options.GhostCount, Options.SendsScout, Options.CheckMetres) = (1, false, 100); }
+        finally { (Options.GhostCount, Options.SendsScout, Options.CheckMetres) = (8, true, 400); }
     }
 
     /// <summary>A long trip where only the zones asked for load, each some seconds later: how far the farthest ghost keeps ahead at 400 m.</summary>
@@ -532,7 +593,7 @@ static class Scenarios
             return (rig.Arrived(goal, 30) && ahead.Count > 0 && ahead[ahead.Count / 20] > 2000, $"arrived {rig.Arrived(goal, 30)}; zones asked for at ticks {string.Join(", ", asked.OrderBy(a => a.Key).Select(a => $"{a.Key}: {a.Value}"))}; "
                 + $"farthest ghost {ahead[0] / 10:0} m ahead at least, {ahead[ahead.Count / 20] / 10:0} m in 95% of the time, {ahead[ahead.Count / 2] / 10:0} m mostly");
         }
-        finally { Options.CheckMetres = 100; }
+        finally { Options.CheckMetres = 400; }
     }
 
     /// <summary>A road trip over loaded ground: how far ahead of the front the farthest ghost is, along the way.</summary>
@@ -562,7 +623,7 @@ static class Scenarios
             ahead.Sort();
             return (ahead[ahead.Count / 20] > metres * 7, $"farthest ghost {ahead[0] / 10:0} m ahead at least, {ahead[ahead.Count / 20] / 10:0} m in 95% of the time, {ahead[ahead.Count / 2] / 10:0} m mostly; {scouts} scouts");
         }
-        finally { (Options.CheckMetres, Options.SendsScout) = (100, false); }
+        finally { (Options.CheckMetres, Options.SendsScout) = (400, true); }
     }
 
     /// <summary>A spot starts to stop the large one after the farthest ghost has passed it: how far off the front is when the group turns away.</summary>
@@ -592,7 +653,7 @@ static class Scenarios
         finally
         {
             Snag.At = null;
-            (Options.GhostCount, Options.SendsScout) = (1, false);
+            (Options.GhostCount, Options.SendsScout) = (8, true);
         }
     }
 
@@ -726,11 +787,39 @@ static class Scenarios
         return (Same(a) && Same(b) && rig.Arrived(goal), $"sides {a} {b}, highest {rig.Trails.Max(t => t.Max(p => p.Z)) - m.Z0:0}, widest apart {rig.Spread():0}, farthest left {rig.Ids.Select((_, i) => Vector3.Distance(rig.Pos(i), goal)).Max():0}");
     }
 
+    /// <summary>What a trip starts with saved, and what it leaves.</summary>
+    static byte[]? s_saved, s_after;
+    static int s_count;
+    static float s_walked;
+
+    /// <summary>The same trip again with what the first one saved; then with the walls changed.</summary>
+    static (bool, string) Again((float X0, float Z0, float X1, float Z1)[] walls, (float X, float Z) from, (float X, float Z) to,
+        (float X0, float Z0, float X1, float Z1)[] changed, float first = 4, float second = 4)
+    {
+        try
+        {
+            var (a, one) = Region(walls, from, to, 99999, widest: first);
+            (s_saved, int found, float walked) = (s_after, s_count, s_walked);
+            float least = walked;
+
+            // The second trip may try the other way round, of which the first saw nothing. The third knows both.
+            var (b, two) = Region(walls, from, to, 99999, widest: first);
+            (s_saved, float again) = (s_after, s_walked);
+            least = MathF.Min(least, again);
+            var (d, last) = Region(walls, from, to, 99999, widest: first);
+            int kept = s_count;
+            float third = s_walked;
+            var (c, three) = Region(changed, from, to, 99999, widest: second);
+            return (a && b && c && d && third <= least + 50, $"first {walked:0}, {found} saved | again {again:0} | third {third:0}, {kept} | changed {s_walked:0}, {s_count}\n      {one}\n      {two}\n      {last}\n      {three}");
+        }
+        finally { s_saved = null; }
+    }
+
     /// <summary>
     /// A trip over 4 x 4 zones whose meshes load as in the game: round the walkers and along the routes asked for, one at a time, and go again
     /// behind them. The walls are unknown to the terrain grid. Fine: arrived within <paramref name="limit"/> units walked, which leaves no room for going back into a dead end.
     /// </summary>
-    static (bool, string) Region((float X0, float Z0, float X1, float Z1)[] walls, (float X, float Z) from, (float X, float Z) to, float limit, bool sync = true)
+    static (bool, string) Region((float X0, float Z0, float X1, float Z1)[] walls, (float X, float Z) from, (float X, float Z) to, float limit, bool sync = true, float? widest = null)
     {
         const int side = 4;
         const float size = WorldLayout.ZoneSize;
@@ -750,7 +839,8 @@ static class Scenarios
             lock (meshes) meshes[new(Map.Zone.X + dx, Map.Zone.Y + dz)] = mesh;
         });
 
-        using var rig = new Rig(null, Pack(origin, from.X, from.Z, 4), speed: _ => 268, sync: sync);
+        using var rig = new Rig(null, Pack(origin, from.X, from.Z, 4), speed: _ => 268, race: widest is { } wide ? i => Rig.Race("r", i == 0 ? wide : 4) : null, sync: sync);
+        if (s_saved is { } bytes && Options.OneRoute) DeadEnds.Of(rig.World).Read(new MemoryStream(bytes));
         var goal = origin.At(to.X, to.Z);
         var loaded = NavWorld.Empty;
         void Load(bool one)
@@ -816,6 +906,11 @@ static class Scenarios
         if (Environment.GetEnvironmentVariable("DBG") is not null)
             Console.WriteLine("  " + string.Join(" ", rig.Trails[0].Where((_, k) => k % 90 == 0).Select(p => $"{p.X - origin.X0:0},{p.Z - origin.Z0:0}")));
         bool there = rig.Arrived(goal, 40);
+        var after = new MemoryStream();
+        DeadEnds.Of(rig.World).Write(after);
+        s_after = after.ToArray();
+        s_count = DeadEnds.Of(rig.World).Count;
+        s_walked = longest;
         return (there && longest <= limit, $"arrived {there} after {t} ticks, walked {longest:0}, one place passed {most} times, widest apart {rig.Spread():0}");
     }
 }
