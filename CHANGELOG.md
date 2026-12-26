@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.1
+## 0.9.2
 
 Everything since 0.8.1.
 
